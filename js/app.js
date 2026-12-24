@@ -28,7 +28,7 @@ import {
 import { buildPdf } from './pdf-writer.js';
 import { buildZip } from './zip-writer.js';
 import { recognizeTextFromCanvas } from './ocr.js';
-import { importFilesToBlobs } from './importers.js';
+import { importFilesToBlobs } from './importers.js?v=4';
 
 const SETTINGS_KEY = 'web_doc_scanner_settings_v1';
 
@@ -346,9 +346,15 @@ async function openScan(scanId) {
 // ============================================================
 async function handleFilesImport(fileList, targetScanId = null) {
   if (!fileList || !fileList.length) return;
-  const items = await importFilesToBlobs(fileList, (name, err) => {
-    showToast(`${name}: ${err.message || 'Import error'}`, { duration: 5000 });
-  });
+  const items = await importFilesToBlobs(
+    fileList,
+    (name, err) => {
+      showToast(`${name}: ${err.message || 'Import error'}`, { duration: 5000 });
+    },
+    (msg) => {
+      showToast(msg, { duration: 4000 });
+    }
+  );
   if (!items.length) return;
 
   // Replace single page flow
