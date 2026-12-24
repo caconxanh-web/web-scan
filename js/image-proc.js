@@ -520,13 +520,15 @@ export function warpPerspective(img, quad, maxDim = 1600) {
 }
 
 /**
- * Compute a smooth per-channel (R, G, B) illumination map via downsampled
- * local maximum + smoothing pass. Removes BOTH uneven shadows AND warm/cool
- * lighting color casts so paper becomes pure neutral white like a flatbed scan.
+ * Compute an edge-preserving per-channel (R, G, B) illumination map.
+ * Uses a fine grid + tight local maximum + bilateral smoothing so SHARP
+ * hand/phone shadow edges are preserved in the illumination estimate and
+ * completely removed when normalizing R/bgR, G/bgG, B/bgB.
  */
-function estimateBackground(canvas, grid = 36) {
-  const bw = Math.max(10, Math.min(grid, Math.round(canvas.width / 16)));
-  const bh = Math.max(10, Math.min(grid, Math.round(canvas.height / 16)));
+function estimateBackground(canvas, maxGrid = 136) {
+  const aspect = canvas.width / Math.max(1, canvas.height);
+  const bw = Math.max(24, Math.min(maxGrid, Math.round(aspect >= 1 ? maxGrid : maxGrid * aspect)));
+  const bh = Math.max(24, Math.min(maxGrid, Math.round(aspect >= 1 ? maxGrid / aspect : maxGrid)));
   const tmp = document.createElement('canvas');
   tmp.width = bw;
   tmp.height = bh;
@@ -535,16 +537,16 @@ function estimateBackground(canvas, grid = 36) {
   const small = tctx.getImageData(0, 0, bw, bh);
   const sd = small.data;
 
-  // Local max dilation per channel so dark ink/lines don't pull down paper estimate
+  // Step 1: Tight 3x3 local max (steps over text/lines without crossing sharp shadow edges)
   const dilR = new Float32Array(bw * bh);
   const dilG = new Float32Array(bw * bh);
   const dilB = new Float32Array(bw * bh);
   for (let y = 0; y < bh; y++) {
     for (let x = 0; x < bw; x++) {
       let mR = 0, mG = 0, mB = 0;
-      for (let dy = -2; dy <= 2; dy++) {
+      for (let dy = -1; dy <= 1; dy++) {
         const ny = Math.max(0, Math.min(bh - 1, y + dy));
-        for (let dx = -2; dx <= 2; dx++) {
+        for (let dx = -1; dx <= 1; dx++) {
           const nx = Math.max(0, Math.min(bw - 1, x + dx));
           const j = (ny * bw + nx) * 4;
           if (sd[j] > mR) mR = sd[j];
@@ -553,33 +555,53 @@ function estimateBackground(canvas, grid = 36) {
         }
       }
       const idx = y * bw + x;
-      dilR[idx] = Math.max(45, mR);
-      dilG[idx] = Math.max(45, mG);
-      dilB[idx] = Math.max(45, mB);
+      dilR[idx] = Math.max(40, mR);
+      dilG[idx] = Math.max(40, mG);
+      dilB[idx] = Math.max(40, mB);
     }
   }
 
-  // Smooth the illumination map (3x3 box blur) to prevent halo artifacts
+  // Step 2: Edge-preserving bilateral filter on the illumination map.
+  // Smooths flat paper inside AND outside shadows WITHOUT bleeding across sharp shadow steps.
+  const outR = new Float32Array(bw * bh);
+  const outG = new Float32Array(bw * bh);
+  const outB = new Float32Array(bw * bh);
+  const rangeInv = 1 / (2 * 18 * 18); // sigma_r = 18 preserves shadow edges cleanly
   for (let y = 0; y < bh; y++) {
     for (let x = 0; x < bw; x++) {
-      let sR = 0, sG = 0, sB = 0, cnt = 0;
-      for (let dy = -1; dy <= 1; dy++) {
+      const ci = y * bw + x;
+      const cR = dilR[ci];
+      const cG = dilG[ci];
+      const cB = dilB[ci];
+      let sR = 0, sG = 0, sB = 0, wSum = 0;
+      for (let dy = -2; dy <= 2; dy++) {
         const ny = Math.max(0, Math.min(bh - 1, y + dy));
-        for (let dx = -1; dx <= 1; dx++) {
+        for (let dx = -2; dx <= 2; dx++) {
           const nx = Math.max(0, Math.min(bw - 1, x + dx));
-          const idx = ny * bw + nx;
-          sR += dilR[idx];
-          sG += dilG[idx];
-          sB += dilB[idx];
-          cnt++;
+          const ni = ny * bw + nx;
+          const dR = dilR[ni] - cR;
+          const dG = dilG[ni] - cG;
+          const dB = dilB[ni] - cB;
+          const dist2 = dR * dR + dG * dG + dB * dB;
+          const wt = Math.exp(-dist2 * rangeInv);
+          sR += dilR[ni] * wt;
+          sG += dilG[ni] * wt;
+          sB += dilB[ni] * wt;
+          wSum += wt;
         }
       }
-      const j = (y * bw + x) * 4;
-      sd[j] = Math.round(sR / cnt);
-      sd[j + 1] = Math.round(sG / cnt);
-      sd[j + 2] = Math.round(sB / cnt);
-      sd[j + 3] = 255;
+      outR[ci] = sR / wSum;
+      outG[ci] = sG / wSum;
+      outB[ci] = sB / wSum;
     }
+  }
+
+  for (let i = 0; i < bw * bh; i++) {
+    const j = i * 4;
+    sd[j] = Math.round(outR[i]);
+    sd[j + 1] = Math.round(outG[i]);
+    sd[j + 2] = Math.round(outB[i]);
+    sd[j + 3] = 255;
   }
   tctx.putImageData(small, 0, 0);
 
@@ -631,7 +653,7 @@ export function applyFilter(canvas, filter = 'document', contrast = 0) {
   const d = imgData.data;
 
   const needBg = filter === 'document' || filter === 'bw' || filter === 'whiteboard' || filter === 'grayscale';
-  const bg = needBg ? estimateBackground(canvas, filter === 'whiteboard' ? 28 : 36) : null;
+  const bg = needBg ? estimateBackground(canvas, filter === 'whiteboard' ? 96 : 136) : null;
 
   const cFactor = Math.pow((contrast + 100) / 100, 1.8);
   // White-point & black-point for true scanner look (affected gently by contrast slider)
