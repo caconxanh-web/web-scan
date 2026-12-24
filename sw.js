@@ -1,4 +1,4 @@
-const CACHE_NAME = 'doc-scanner-v3';
+const CACHE_NAME = 'doc-scanner-v4';
 const ASSETS = [
   './',
   './index.html',
@@ -29,23 +29,21 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+// Network-first so updates always apply immediately when online; fall back to cache offline
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   event.respondWith(
-    caches.match(req).then((cached) => {
-      const fetchPromise = fetch(req)
-        .then((res) => {
-          if (res && res.status === 200) {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-          }
-          return res;
-        })
-        .catch(() => cached);
-      return cached || fetchPromise;
-    })
+    fetch(req)
+      .then((res) => {
+        if (res && res.status === 200) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+        }
+        return res;
+      })
+      .catch(() => caches.match(req))
   );
 });
