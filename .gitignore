@@ -1,0 +1,10 @@
+# macOS
+.DS_Store
+
+# Reference video (not part of the deployed app)
+*.MP4
+*.mp4
+
+# Local tooling / deploy
+node_modules/
+.vercel/

@@ -1,0 +1,17 @@
+{
+  "name": "Scanner — Quét tài liệu miễn phí",
+  "short_name": "Scanner",
+  "description": "Máy quét tài liệu chạy trực tiếp trên trình duyệt: miễn phí, không đóng dấu, không giới hạn trang, dữ liệu lưu trên máy bạn.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#FAF8F2",
+  "theme_color": "#FFD84D",
+  "icons": [
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
