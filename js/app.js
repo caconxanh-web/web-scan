@@ -24,7 +24,7 @@ import {
   hydrateAnnotations,
   drawAnnotations,
   combineTwoPagesToA4
-} from './image-proc.js?v=6';
+} from './image-proc.js?v=7';
 import { buildPdf } from './pdf-writer.js';
 import { buildZip } from './zip-writer.js';
 import { recognizeTextFromCanvas } from './ocr.js';
@@ -129,7 +129,9 @@ const state = {
   annDragOffset: null,
   annPendingTextPos: null,
   // Signature pad
-  sigPadDrawing: false
+  sigPadDrawing: false,
+  // Import preview state
+  pendingImport: null // { items, targetScanId, selectedIdx, filter, contrast, autoCrop, thumbUrls, cache }
 };
 
 state.t = createTranslator(state.settings.lang);
@@ -344,97 +346,246 @@ async function openScan(scanId) {
 // ============================================================
 // IMPORTING FILES
 // ============================================================
+// ============================================================
+// LOADING OVERLAY & IMPORT PREVIEW
+// ============================================================
+const LOADING_TIPS_VI = [
+  'Ảnh được xử lý trực tiếp trên máy bạn, không tải lên máy chủ.',
+  'Bạn có thể chỉnh lại 4 góc cắt và bộ lọc ở bước xem trước.',
+  'Dùng bộ lọc Document hoặc Trắng đen để xóa bóng điện thoại.',
+  'Giữ yên camera trên tờ giấy để tự động chụp nhiều bài liên tục.'
+];
+let loadingTipTimer = null;
+
+function showLoading(title, status = '', pct = 10) {
+  $('loading-title').textContent = title || 'Đang xử lý...';
+  $('loading-status').textContent = status || 'Vui lòng chờ trong giây lát...';
+  $('loading-progress-fill').style.width = `${Math.max(6, Math.min(100, Math.round(pct)))}%`;
+  let tipIdx = 0;
+  $('loading-tip').textContent = LOADING_TIPS_VI[0];
+  clearInterval(loadingTipTimer);
+  loadingTipTimer = setInterval(() => {
+    tipIdx = (tipIdx + 1) % LOADING_TIPS_VI.length;
+    $('loading-tip').textContent = LOADING_TIPS_VI[tipIdx];
+  }, 2400);
+  $('loading-overlay').classList.remove('hidden');
+}
+
+function updateLoading(status, pct) {
+  if (status) $('loading-status').textContent = status;
+  if (typeof pct === 'number') {
+    $('loading-progress-fill').style.width = `${Math.max(6, Math.min(100, Math.round(pct)))}%`;
+  }
+}
+
+function hideLoading() {
+  clearInterval(loadingTipTimer);
+  loadingTipTimer = null;
+  $('loading-overlay').classList.add('hidden');
+}
+
 async function handleFilesImport(fileList, targetScanId = null) {
   if (!fileList || !fileList.length) return;
-  const items = await importFilesToBlobs(
-    fileList,
-    (name, err) => {
-      showToast(`${name}: ${err.message || 'Import error'}`, { duration: 5000 });
-    },
-    (msg) => {
-      showToast(msg, { duration: 4000 });
-    }
+  const totalFiles = fileList.length;
+  showLoading(
+    totalFiles > 1 ? `Đang tải ${totalFiles} file...` : 'Đang mở ảnh của bạn...',
+    'Đang chuẩn bị dữ liệu...',
+    15
   );
+
+  // Yield one frame so the loading screen paints immediately
+  await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+
+  let items = [];
+  try {
+    items = await importFilesToBlobs(
+      fileList,
+      (name, err) => {
+        showToast(`${name}: ${err.message || 'Import error'}`, { duration: 5000 });
+      },
+      (msg) => {
+        updateLoading(msg, 45);
+      }
+    );
+  } finally {
+    hideLoading();
+  }
+
   if (!items.length) return;
 
-  // Replace single page flow
+  // Replace single page flow (direct)
   if (state.retakePageId && state.currentPageId && items[0]) {
+    showLoading('Đang thay thế trang...', 'Đang tự dò mép & làm sạch ảnh...', 55);
     const page = state.pages.find((p) => p.id === state.retakePageId);
     state.retakePageId = null;
-    if (page) {
-      page.originalBlob = items[0].blob;
-      page.quad = fullQuad();
-      if (!items[0].isAlreadyFlat) {
-        const img = await loadImageFromBlob(page.originalBlob);
-        const det = findDocumentQuad(img);
-        page.quad = det.quad;
-        page.needsReview = det.confidence < 0.6;
-      }
-      await processPagePreview(page);
-      await syncScanMetadata(page.scanId);
-      await openSinglePage(page.id);
-      return;
-    }
-  }
-
-  let scanId = targetScanId || (state.activeView === 'grid' && state.currentScan ? state.currentScan.id : null);
-  if (!scanId) {
-    const scan = await ensureNewScan();
-    scanId = scan.id;
-  }
-
-  const existing = await getPagesByScan(scanId);
-  let nextOrder = existing.length ? Math.max(...existing.map((p) => p.order)) + 1 : 0;
-
-  const newPages = [];
-  for (const item of items) {
-    const page = {
-      id: uid(),
-      scanId,
-      order: nextOrder++,
-      originalBlob: item.blob,
-      previewBlob: item.blob, // instant placeholder before processing
-      quad: fullQuad(),
-      filter: item.isAlreadyFlat ? 'original' : state.settings.defaultFilter,
-      contrast: 0,
-      rotation: 0,
-      needsReview: false,
-      annotations: [],
-      ocrText: '',
-      createdAt: Date.now()
-    };
-    await putPage(page);
-    newPages.push(page);
-  }
-
-  await syncScanMetadata(scanId);
-  await openScan(scanId);
-
-  // Process auto-crop & filter progressively
-  const workingEl = $('grid-working');
-  workingEl.classList.remove('hidden');
-  for (let i = 0; i < newPages.length; i++) {
-    workingEl.textContent = state.t('workingOn', i + 1, newPages.length);
-    const page = newPages[i];
     try {
-      const img = await loadImageFromBlob(page.originalBlob);
-      if (!items[i].isAlreadyFlat) {
-        const det = findDocumentQuad(img);
-        page.quad = det.quad;
-        page.needsReview = det.confidence < 0.62;
+      if (page) {
+        page.originalBlob = items[0].blob;
+        page.quad = fullQuad();
+        if (!items[0].isAlreadyFlat) {
+          const img = await loadImageFromBlob(page.originalBlob);
+          const det = findDocumentQuad(img);
+          page.quad = det.quad;
+          page.needsReview = det.confidence < 0.6;
+        }
+        await processPagePreview(page);
+        await syncScanMetadata(page.scanId);
+        await openSinglePage(page.id);
       }
-      await processPagePreview(page);
-    } catch (err) {
-      console.error('Page process error', err);
+    } finally {
+      hideLoading();
     }
-    if (state.activeView === 'grid' && state.currentScan?.id === scanId) {
-      await syncScanMetadata(scanId);
-      renderGridView();
-    }
+    return;
   }
-  workingEl.classList.add('hidden');
-  await syncScanMetadata(scanId);
-  if (state.activeView === 'grid') renderGridView();
+
+  await openImportPreviewModal(items, targetScanId);
+}
+
+function cleanupPendingImport() {
+  if (!state.pendingImport) return;
+  state.pendingImport.thumbUrls.forEach((u) => URL.revokeObjectURL(u));
+  state.pendingImport = null;
+}
+
+async function openImportPreviewModal(items, targetScanId = null) {
+  cleanupPendingImport();
+  const effectiveTarget = targetScanId || (state.activeView === 'grid' && state.currentScan ? state.currentScan.id : null);
+  const initialFilter = items[0].isAlreadyFlat ? 'original' : state.settings.defaultFilter;
+  const thumbUrls = items.map((it) => URL.createObjectURL(it.blob));
+
+  state.pendingImport = {
+    items,
+    targetScanId: effectiveTarget,
+    selectedIdx: 0,
+    filter: initialFilter,
+    contrast: 0,
+    autoCrop: !items[0].isAlreadyFlat,
+    thumbUrls,
+    cache: new Map() // idx -> { img, det, baseCropped, baseFull }
+  };
+
+  $('import-preview-title').textContent = `Xem trước & tùy chọn (${items.length} trang)`;
+  $('import-name-row').classList.toggle('hidden', Boolean(effectiveTarget));
+  $('import-scan-name').value = formatScanDefaultName();
+  $('import-contrast').value = '0';
+  $('import-contrast-val').textContent = '0';
+  $('import-auto-crop').checked = state.pendingImport.autoCrop;
+  $('import-filter-group').querySelectorAll('.seg-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.filter === initialFilter);
+  });
+
+  const thumbsWrap = $('import-preview-thumbs');
+  thumbsWrap.innerHTML = '';
+  thumbsWrap.classList.toggle('hidden', items.length <= 1);
+  items.forEach((_, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `import-thumb-btn${idx === 0 ? ' active' : ''}`;
+    const img = document.createElement('img');
+    img.src = thumbUrls[idx];
+    img.alt = `Page ${idx + 1}`;
+    btn.appendChild(img);
+    btn.onclick = () => {
+      if (!state.pendingImport) return;
+      state.pendingImport.selectedIdx = idx;
+      thumbsWrap.querySelectorAll('.import-thumb-btn').forEach((el, i) => el.classList.toggle('active', i === idx));
+      renderImportPreviewCanvas();
+    };
+    thumbsWrap.appendChild(btn);
+  });
+
+  openDialog('dlg-import-preview');
+  await renderImportPreviewCanvas();
+}
+
+async function renderImportPreviewCanvas() {
+  const pi = state.pendingImport;
+  if (!pi) return;
+  const idx = pi.selectedIdx;
+  const item = pi.items[idx];
+  const { warpPerspective, applyFilter } = await import('./image-proc.js?v=7');
+
+  let cached = pi.cache.get(idx);
+  if (!cached) {
+    const img = await loadImageFromBlob(item.blob);
+    const det = item.isAlreadyFlat ? { quad: fullQuad(), confidence: 1 } : findDocumentQuad(img);
+    const baseCropped = warpPerspective(img, det.quad, 900);
+    const baseFull = warpPerspective(img, fullQuad(), 900);
+    cached = { img, det, baseCropped, baseFull };
+    pi.cache.set(idx, cached);
+  }
+
+  const base = pi.autoCrop ? cached.baseCropped : cached.baseFull;
+  const out = $('import-preview-canvas');
+  out.width = base.width;
+  out.height = base.height;
+  out.getContext('2d').drawImage(base, 0, 0);
+  applyFilter(out, pi.filter, pi.contrast);
+}
+
+async function commitPendingImport() {
+  const pi = state.pendingImport;
+  if (!pi) return;
+  const scanName = ($('import-scan-name').value || '').trim() || formatScanDefaultName();
+  const { items, targetScanId, filter, contrast, autoCrop, cache } = pi;
+  closeDialog('dlg-import-preview');
+
+  showLoading('Đang tạo bản quét...', `Đang xử lý 0 / ${items.length} trang`, 8);
+  await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+
+  try {
+    let scanId = targetScanId;
+    if (!scanId) {
+      const scan = await ensureNewScan();
+      scan.title = scanName;
+      await putScan(scan);
+      scanId = scan.id;
+    }
+
+    const existing = await getPagesByScan(scanId);
+    let nextOrder = existing.length ? Math.max(...existing.map((p) => p.order)) + 1 : 0;
+
+    for (let i = 0; i < items.length; i++) {
+      updateLoading(`Đang xử lý ${i + 1} / ${items.length} trang...`, ((i + 0.3) / items.length) * 95);
+      await new Promise((r) => setTimeout(r, 0));
+
+      const item = items[i];
+      let quad = fullQuad();
+      let needsReview = false;
+      if (autoCrop && !item.isAlreadyFlat) {
+        const det = cache.get(i)?.det || findDocumentQuad(await loadImageFromBlob(item.blob));
+        quad = det.quad;
+        needsReview = det.confidence < 0.62;
+      }
+
+      const page = {
+        id: uid(),
+        scanId,
+        order: nextOrder++,
+        originalBlob: item.blob,
+        previewBlob: item.blob,
+        quad,
+        filter,
+        contrast,
+        rotation: 0,
+        needsReview,
+        annotations: [],
+        ocrText: '',
+        createdAt: Date.now()
+      };
+      await processPagePreview(page);
+    }
+
+    updateLoading('Hoàn tất!', 100);
+    await syncScanMetadata(scanId);
+    cleanupPendingImport();
+    await openScan(scanId);
+  } catch (err) {
+    console.error('Commit import failed', err);
+    showToast(err.message || 'Lỗi xử lý ảnh', { duration: 5000 });
+  } finally {
+    hideLoading();
+  }
 }
 
 // ============================================================
@@ -858,7 +1009,7 @@ async function openFilterEditor(page, batchMode = false) {
 
   const img = await loadImageFromBlob(page.originalBlob);
   // Pre-warp once into a preview base canvas for super responsive slider updates
-  const { warpPerspective, rotateCanvas } = await import('./image-proc.js?v=6');
+  const { warpPerspective, rotateCanvas } = await import('./image-proc.js?v=7');
   let base = warpPerspective(img, page.quad || fullQuad(), 900);
   base = rotateCanvas(base, page.rotation || 0);
   state.filterBaseCanvas = base;
@@ -871,7 +1022,7 @@ async function openFilterEditor(page, batchMode = false) {
 async function renderFilterStrip() {
   const strip = $('filter-strip');
   strip.innerHTML = '';
-  const { applyFilter } = await import('./image-proc.js?v=6');
+  const { applyFilter } = await import('./image-proc.js?v=7');
   for (const f of FILTER_LIST) {
     const chip = document.createElement('button');
     chip.type = 'button';
@@ -902,7 +1053,7 @@ async function renderFilterPreview() {
   out.width = base.width;
   out.height = base.height;
   out.getContext('2d').drawImage(base, 0, 0);
-  const { applyFilter } = await import('./image-proc.js?v=6');
+  const { applyFilter } = await import('./image-proc.js?v=7');
   applyFilter(out, state.filterValue, state.filterContrast);
 }
 
@@ -1816,6 +1967,34 @@ function initEvents() {
       if (err?.name !== 'AbortError') showToast(err.message || 'Share failed');
     }
   };
+
+  // Import preview modal
+  bindSegGroup('import-filter-group', (btn) => {
+    if (!state.pendingImport) return;
+    state.pendingImport.filter = btn.dataset.filter;
+    renderImportPreviewCanvas();
+  });
+  $('import-contrast').addEventListener('input', (e) => {
+    const val = parseInt(e.target.value, 10) || 0;
+    $('import-contrast-val').textContent = String(val);
+    if (state.pendingImport) {
+      state.pendingImport.contrast = val;
+      renderImportPreviewCanvas();
+    }
+  });
+  $('import-auto-crop').addEventListener('change', (e) => {
+    if (state.pendingImport) {
+      state.pendingImport.autoCrop = e.target.checked;
+      renderImportPreviewCanvas();
+    }
+  });
+  const cancelImportPreview = () => {
+    closeDialog('dlg-import-preview');
+    cleanupPendingImport();
+  };
+  $('btn-import-cancel').onclick = cancelImportPreview;
+  $('btn-import-preview-close').onclick = cancelImportPreview;
+  $('btn-import-apply').onclick = commitPendingImport;
 }
 
 // Service Worker registration for offline support

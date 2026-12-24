@@ -523,6 +523,78 @@
     </div>
   </dialog>
 
-  <script type="module" src="./js/app.js?v=6"></script>
+  <!-- Fullscreen animated scanning loading screen -->
+  <div id="loading-overlay" class="loading-overlay hidden" role="status" aria-live="polite">
+    <div class="loading-card">
+      <div class="scan-anim" aria-hidden="true">
+        <div class="scan-anim-sheet">
+          <div class="scan-anim-line"></div>
+          <div class="scan-anim-line short"></div>
+          <div class="scan-anim-line"></div>
+          <div class="scan-anim-line mid"></div>
+          <div class="scan-anim-bar"></div>
+        </div>
+      </div>
+      <h3 id="loading-title" class="loading-title">Đang chuẩn bị bản quét...</h3>
+      <p id="loading-status" class="loading-status">Đang đọc ảnh của bạn...</p>
+      <div class="progress-bar"><div id="loading-progress-fill" class="progress-fill"></div></div>
+      <p id="loading-tip" class="loading-tip">Ảnh được xử lý trực tiếp trên máy bạn, không tải lên máy chủ.</p>
+    </div>
+  </div>
+
+  <!-- Import preview & options dialog -->
+  <dialog id="dlg-import-preview" class="modal modal-wide">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="import-preview-title">Xem trước & tùy chọn</h3>
+        <button class="modal-close" id="btn-import-preview-close" type="button" aria-label="Close">×</button>
+      </div>
+
+      <div id="import-preview-stage" class="import-preview-stage">
+        <canvas id="import-preview-canvas"></canvas>
+      </div>
+      <div id="import-preview-thumbs" class="import-preview-thumbs"></div>
+
+      <div class="import-options-grid">
+        <div id="import-name-row">
+          <label class="field-label" for="import-scan-name">Tên bản quét</label>
+          <input id="import-scan-name" class="text-input" type="text" maxlength="100">
+        </div>
+
+        <div>
+          <span class="field-label">Bộ lọc</span>
+          <div id="import-filter-group" class="import-filter-group">
+            <button class="seg-btn active" data-filter="document" type="button">Document</button>
+            <button class="seg-btn" data-filter="bw" type="button">Trắng đen</button>
+            <button class="seg-btn" data-filter="grayscale" type="button">Xám</button>
+            <button class="seg-btn" data-filter="whiteboard" type="button">Bảng</button>
+            <button class="seg-btn" data-filter="vivid" type="button">Rực rỡ</button>
+            <button class="seg-btn" data-filter="original" type="button">Gốc</button>
+          </div>
+        </div>
+
+        <div class="contrast-row">
+          <label for="import-contrast">Độ tương phản</label>
+          <input id="import-contrast" type="range" min="-50" max="60" value="0">
+          <span id="import-contrast-val" class="contrast-val">0</span>
+        </div>
+
+        <label class="checkbox-row">
+          <input id="import-auto-crop" type="checkbox" checked>
+          <span>
+            <strong>Tự động cắt sát mép giấy</strong>
+            <small>Bạn vẫn có thể kéo chỉnh lại 4 góc bất cứ lúc nào.</small>
+          </span>
+        </label>
+      </div>
+
+      <div class="modal-foot spread">
+        <button id="btn-import-cancel" class="btn btn-secondary" type="button">Hủy</button>
+        <button id="btn-import-apply" class="btn btn-primary" type="button">Thêm & xử lý</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="./js/app.js?v=7"></script>
 </body>
 </html>
