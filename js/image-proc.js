@@ -498,8 +498,8 @@ export function applyFilter(canvas, filter = 'document', contrast = 0) {
 
   const cFactor = Math.pow((contrast + 100) / 100, 1.8);
   // White-point & black-point for true scanner look (affected gently by contrast slider)
-  const docWhitePt = Math.max(175, Math.min(242, 220 - contrast * 0.45));
-  const docBlackPt = Math.max(0, Math.min(75, 22 + contrast * 0.25));
+  const docWhitePt = Math.max(170, Math.min(238, 212 - contrast * 0.45));
+  const docBlackPt = Math.max(0, Math.min(70, 18 + contrast * 0.25));
   const docSpan = Math.max(1, docWhitePt - docBlackPt);
 
   for (let i = 0; i < d.length; i += 4) {
@@ -561,20 +561,20 @@ export function applyFilter(canvas, filter = 'document', contrast = 0) {
       const stretched = Math.max(0, Math.min(1, (lum - docBlackPt) / docSpan));
       r = g = b = clampByte(Math.pow(stretched, 1.35) * 255);
     } else if (filter === 'bw') {
-      // Crisp anti-aliased black & white photocopy/scan look
+      // Crisp anti-aliased black & white scan without swelling bold Vietnamese text
       const nr = Math.min(255, (r * 255) / Math.max(45, bg[i]));
       const ng = Math.min(255, (g * 255) / Math.max(45, bg[i + 1]));
       const nb = Math.min(255, (b * 255) / Math.max(45, bg[i + 2]));
       const lum = 0.299 * nr + 0.587 * ng + 0.114 * nb;
-      const hi = Math.max(150, Math.min(230, 198 - contrast * 0.55));
-      const lo = Math.max(60, hi - 58);
+      const hi = Math.max(145, Math.min(220, 186 - contrast * 0.5));
+      const lo = Math.max(55, hi - 52);
       if (lum >= hi) {
         r = g = b = 255;
       } else if (lum <= lo) {
-        r = g = b = 0;
+        r = g = b = 12;
       } else {
         const t = (lum - lo) / (hi - lo);
-        r = g = b = clampByte(t * t * 255);
+        r = g = b = clampByte(Math.pow(t, 1.12) * 255);
       }
     } else if (filter === 'photo') {
       r = clampByte((r - 128) * 1.06 + 130);
