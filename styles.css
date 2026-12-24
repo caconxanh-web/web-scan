@@ -1491,6 +1491,14 @@ dialog.modal-wide {
   border-radius: 6px;
   background: #FFF;
   box-shadow: var(--shadow-sm);
+  touch-action: none;
+}
+
+.import-preview-bar {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .import-preview-thumbs {

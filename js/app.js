@@ -24,7 +24,7 @@ import {
   hydrateAnnotations,
   drawAnnotations,
   combineTwoPagesToA4
-} from './image-proc.js?v=8';
+} from './image-proc.js?v=9';
 import { buildPdf } from './pdf-writer.js';
 import { buildZip } from './zip-writer.js';
 import { recognizeTextFromCanvas } from './ocr.js';
@@ -461,8 +461,10 @@ async function openImportPreviewModal(items, targetScanId = null) {
     paperSize: 'a4-portrait',
     contrast: 0,
     autoCrop: !items[0].isAlreadyFlat,
+    editCorners: false,
+    dragIdx: -1,
     thumbUrls,
-    cache: new Map() // idx -> { img, det, baseCropped, baseFull }
+    cache: new Map() // idx -> { img, det, quad, baseCropped, baseFull }
   };
 
   $('import-preview-title').textContent = `Xem trước & tùy chọn (${items.length} trang)`;
@@ -471,6 +473,10 @@ async function openImportPreviewModal(items, targetScanId = null) {
   $('import-contrast').value = '0';
   $('import-contrast-val').textContent = '0';
   $('import-auto-crop').checked = state.pendingImport.autoCrop;
+  $('btn-import-edit-corners').textContent = '✂ Chỉnh 4 góc';
+  $('btn-import-edit-corners').classList.remove('active');
+  $('btn-import-reset-corners').classList.add('hidden');
+  $('btn-import-full-corners').classList.add('hidden');
   $('import-filter-group').querySelectorAll('.seg-btn').forEach((b) => {
     b.classList.toggle('active', b.dataset.filter === initialFilter);
   });
@@ -507,18 +513,66 @@ async function renderImportPreviewCanvas() {
   if (!pi) return;
   const idx = pi.selectedIdx;
   const item = pi.items[idx];
-  const { warpPerspective, applyFilter, frameCanvasToPaper } = await import('./image-proc.js?v=8');
+  const { warpPerspective, applyFilter, frameCanvasToPaper } = await import('./image-proc.js?v=9');
 
   let cached = pi.cache.get(idx);
   if (!cached) {
     const img = await loadImageFromBlob(item.blob);
     const det = item.isAlreadyFlat ? { quad: fullQuad(), confidence: 1 } : findDocumentQuad(img);
-    const baseCropped = warpPerspective(img, det.quad, 900);
+    const quad = det.quad.map((p) => ({ ...p }));
+    const baseCropped = warpPerspective(img, quad, 900);
     const baseFull = warpPerspective(img, fullQuad(), 900);
-    cached = { img, det, baseCropped, baseFull };
+    cached = { img, det, quad, baseCropped, baseFull, customEdited: false };
     pi.cache.set(idx, cached);
   }
 
+  const out = $('import-preview-canvas');
+
+  // Corner-editing mode: draw original photo + 4 draggable handles
+  if (pi.editCorners) {
+    const img = cached.img;
+    const maxW = 500;
+    const maxH = Math.max(220, Math.round(window.innerHeight * 0.42));
+    const scale = Math.min(maxW / img.naturalWidth, maxH / img.naturalHeight, 1.5);
+    out.width = Math.round(img.naturalWidth * scale);
+    out.height = Math.round(img.naturalHeight * scale);
+    out.style.cursor = 'crosshair';
+    const ctx = out.getContext('2d');
+    ctx.drawImage(img, 0, 0, out.width, out.height);
+
+    const pts = cached.quad.map((p) => ({ x: p.x * out.width, y: p.y * out.height }));
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.38)';
+    ctx.beginPath();
+    ctx.rect(0, 0, out.width, out.height);
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 3; i >= 0; i--) ctx.lineTo(pts[i].x, pts[i].y);
+    ctx.closePath();
+    ctx.fill('evenodd');
+    ctx.restore();
+
+    ctx.save();
+    ctx.beginPath();
+    pts.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+    ctx.closePath();
+    ctx.strokeStyle = '#FFD84D';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    pts.forEach((p) => {
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 12, 0, Math.PI * 2);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fill();
+      ctx.lineWidth = 3.5;
+      ctx.strokeStyle = '#D9531E';
+      ctx.stroke();
+    });
+    ctx.restore();
+    return;
+  }
+
+  out.style.cursor = 'default';
   const base = pi.autoCrop ? cached.baseCropped : cached.baseFull;
   const work = document.createElement('canvas');
   work.width = base.width;
@@ -530,7 +584,6 @@ async function renderImportPreviewCanvas() {
     ? frameCanvasToPaper(work, pi.paperSize, 900)
     : work;
 
-  const out = $('import-preview-canvas');
   out.width = framed.width;
   out.height = framed.height;
   out.getContext('2d').drawImage(framed, 0, 0);
@@ -565,9 +618,13 @@ async function commitPendingImport() {
       const item = items[i];
       let quad = fullQuad();
       let needsReview = false;
-      if (autoCrop && !item.isAlreadyFlat) {
-        const det = cache.get(i)?.det || findDocumentQuad(await loadImageFromBlob(item.blob));
-        quad = det.quad;
+      const cachedItem = cache.get(i);
+      if (cachedItem?.customEdited) {
+        quad = cachedItem.quad;
+        needsReview = false;
+      } else if (autoCrop && !item.isAlreadyFlat) {
+        const det = cachedItem?.det || findDocumentQuad(await loadImageFromBlob(item.blob));
+        quad = cachedItem?.quad || det.quad;
         needsReview = det.confidence < 0.62;
       }
 
@@ -1023,7 +1080,7 @@ async function openFilterEditor(page, batchMode = false) {
 
   const img = await loadImageFromBlob(page.originalBlob);
   // Pre-warp once into a preview base canvas for super responsive slider updates
-  const { warpPerspective, rotateCanvas } = await import('./image-proc.js?v=8');
+  const { warpPerspective, rotateCanvas } = await import('./image-proc.js?v=9');
   let base = warpPerspective(img, page.quad || fullQuad(), 900);
   base = rotateCanvas(base, page.rotation || 0);
   state.filterBaseCanvas = base;
@@ -1036,7 +1093,7 @@ async function openFilterEditor(page, batchMode = false) {
 async function renderFilterStrip() {
   const strip = $('filter-strip');
   strip.innerHTML = '';
-  const { applyFilter } = await import('./image-proc.js?v=8');
+  const { applyFilter } = await import('./image-proc.js?v=9');
   for (const f of FILTER_LIST) {
     const chip = document.createElement('button');
     chip.type = 'button';
@@ -1067,7 +1124,7 @@ async function renderFilterPreview() {
   out.width = base.width;
   out.height = base.height;
   out.getContext('2d').drawImage(base, 0, 0);
-  const { applyFilter } = await import('./image-proc.js?v=8');
+  const { applyFilter } = await import('./image-proc.js?v=9');
   applyFilter(out, state.filterValue, state.filterContrast);
 }
 
@@ -2007,6 +2064,79 @@ function initEvents() {
       renderImportPreviewCanvas();
     }
   });
+  // Import preview corner editing controls
+  const importCanvas = $('import-preview-canvas');
+  const toggleImportCornerUI = (editing) => {
+    const btn = $('btn-import-edit-corners');
+    btn.textContent = editing ? '✓ Xong cắt góc' : '✂ Chỉnh 4 góc';
+    btn.classList.toggle('active', editing);
+    $('btn-import-reset-corners').classList.toggle('hidden', !editing);
+    $('btn-import-full-corners').classList.toggle('hidden', !editing);
+  };
+  $('btn-import-edit-corners').onclick = async () => {
+    const pi = state.pendingImport;
+    if (!pi) return;
+    if (pi.editCorners) {
+      // Finish editing: rebuild cropped base canvas from adjusted quad
+      const cached = pi.cache.get(pi.selectedIdx);
+      if (cached) {
+        const { warpPerspective } = await import('./image-proc.js?v=9');
+        cached.baseCropped = warpPerspective(cached.img, cached.quad, 900);
+        cached.customEdited = true;
+        pi.autoCrop = true;
+        $('import-auto-crop').checked = true;
+      }
+      pi.editCorners = false;
+    } else {
+      pi.editCorners = true;
+    }
+    toggleImportCornerUI(pi.editCorners);
+    renderImportPreviewCanvas();
+  };
+  $('btn-import-reset-corners').onclick = () => {
+    const pi = state.pendingImport;
+    const cached = pi?.cache.get(pi.selectedIdx);
+    if (!cached) return;
+    cached.quad = findDocumentQuad(cached.img).quad.map((p) => ({ ...p }));
+    renderImportPreviewCanvas();
+  };
+  $('btn-import-full-corners').onclick = () => {
+    const pi = state.pendingImport;
+    const cached = pi?.cache.get(pi.selectedIdx);
+    if (!cached) return;
+    cached.quad = fullQuad();
+    renderImportPreviewCanvas();
+  };
+  importCanvas.addEventListener('pointerdown', (e) => {
+    const pi = state.pendingImport;
+    if (!pi || !pi.editCorners) return;
+    const cached = pi.cache.get(pi.selectedIdx);
+    if (!cached) return;
+    const pt = getCanvasPointer(importCanvas, e);
+    let bestIdx = -1;
+    let bestDist = 0.09;
+    cached.quad.forEach((p, i) => {
+      const d = Math.hypot(p.x - pt.x, p.y - pt.y);
+      if (d < bestDist) { bestDist = d; bestIdx = i; }
+    });
+    if (bestIdx >= 0) {
+      pi.dragIdx = bestIdx;
+      importCanvas.setPointerCapture(e.pointerId);
+    }
+  });
+  importCanvas.addEventListener('pointermove', (e) => {
+    const pi = state.pendingImport;
+    if (!pi || !pi.editCorners || pi.dragIdx < 0) return;
+    const cached = pi.cache.get(pi.selectedIdx);
+    if (!cached) return;
+    cached.quad[pi.dragIdx] = getCanvasPointer(importCanvas, e);
+    cached.customEdited = true;
+    renderImportPreviewCanvas();
+  });
+  importCanvas.addEventListener('pointerup', () => {
+    if (state.pendingImport) state.pendingImport.dragIdx = -1;
+  });
+
   const cancelImportPreview = () => {
     closeDialog('dlg-import-preview');
     cleanupPendingImport();
