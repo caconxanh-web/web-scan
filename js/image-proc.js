@@ -715,14 +715,54 @@ function wrapText(ctx, text, maxWidth) {
   return lines;
 }
 
+export const PAPER_SIZES = {
+  auto: null,
+  'a4-portrait': { w: 1240, h: 1754 },
+  'a4-landscape': { w: 1754, h: 1240 },
+  'a5-portrait': { w: 874, h: 1240 },
+  letter: { w: 1275, h: 1650 }
+};
+
 /**
- * Full pipeline: take a page record, warp -> filter -> rotate -> draw annotations -> return canvas.
+ * Place a processed scan canvas cleanly centered inside a white paper frame
+ * (A4 portrait/landscape, A5, Letter) with balanced white margins.
+ */
+export function frameCanvasToPaper(canvas, paperSize = 'auto', maxDim = 1600, marginRatio = 0.035) {
+  const spec = PAPER_SIZES[paperSize];
+  if (!spec) return canvas;
+  const scaleOut = Math.min(1, maxDim / Math.max(spec.w, spec.h));
+  const pw = Math.round(spec.w * scaleOut);
+  const ph = Math.round(spec.h * scaleOut);
+  const out = document.createElement('canvas');
+  out.width = pw;
+  out.height = ph;
+  const ctx = out.getContext('2d');
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, pw, ph);
+
+  const pad = Math.round(Math.min(pw, ph) * marginRatio);
+  const availW = pw - pad * 2;
+  const availH = ph - pad * 2;
+  const fit = Math.min(availW / canvas.width, availH / canvas.height);
+  const dw = Math.round(canvas.width * fit);
+  const dh = Math.round(canvas.height * fit);
+  const dx = Math.round((pw - dw) / 2);
+  const dy = Math.round((ph - dh) / 2);
+  ctx.drawImage(canvas, dx, dy, dw, dh);
+  return out;
+}
+
+/**
+ * Full pipeline: take a page record, warp -> filter -> rotate -> paper frame -> draw annotations -> return canvas.
  */
 export async function renderPageToCanvas(page, { maxDim = 1600, includeAnnotations = true } = {}) {
   const img = await loadImageFromBlob(page.originalBlob);
   let canvas = warpPerspective(img, page.quad || fullQuad(), maxDim);
   canvas = applyFilter(canvas, page.filter || 'document', page.contrast || 0);
   canvas = rotateCanvas(canvas, page.rotation || 0);
+  if (page.paperSize && page.paperSize !== 'auto') {
+    canvas = frameCanvasToPaper(canvas, page.paperSize, maxDim);
+  }
 
   if (includeAnnotations && page.annotations && page.annotations.length > 0) {
     const hydrated = await hydrateAnnotations(page.annotations);

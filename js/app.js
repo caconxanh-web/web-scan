@@ -24,7 +24,7 @@ import {
   hydrateAnnotations,
   drawAnnotations,
   combineTwoPagesToA4
-} from './image-proc.js?v=7';
+} from './image-proc.js?v=8';
 import { buildPdf } from './pdf-writer.js';
 import { buildZip } from './zip-writer.js';
 import { recognizeTextFromCanvas } from './ocr.js';
@@ -458,6 +458,7 @@ async function openImportPreviewModal(items, targetScanId = null) {
     targetScanId: effectiveTarget,
     selectedIdx: 0,
     filter: initialFilter,
+    paperSize: 'a4-portrait',
     contrast: 0,
     autoCrop: !items[0].isAlreadyFlat,
     thumbUrls,
@@ -472,6 +473,9 @@ async function openImportPreviewModal(items, targetScanId = null) {
   $('import-auto-crop').checked = state.pendingImport.autoCrop;
   $('import-filter-group').querySelectorAll('.seg-btn').forEach((b) => {
     b.classList.toggle('active', b.dataset.filter === initialFilter);
+  });
+  $('import-paper-group').querySelectorAll('.seg-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.paper === 'a4-portrait');
   });
 
   const thumbsWrap = $('import-preview-thumbs');
@@ -503,7 +507,7 @@ async function renderImportPreviewCanvas() {
   if (!pi) return;
   const idx = pi.selectedIdx;
   const item = pi.items[idx];
-  const { warpPerspective, applyFilter } = await import('./image-proc.js?v=7');
+  const { warpPerspective, applyFilter, frameCanvasToPaper } = await import('./image-proc.js?v=8');
 
   let cached = pi.cache.get(idx);
   if (!cached) {
@@ -516,18 +520,27 @@ async function renderImportPreviewCanvas() {
   }
 
   const base = pi.autoCrop ? cached.baseCropped : cached.baseFull;
+  const work = document.createElement('canvas');
+  work.width = base.width;
+  work.height = base.height;
+  work.getContext('2d').drawImage(base, 0, 0);
+  applyFilter(work, pi.filter, pi.contrast);
+
+  const framed = pi.paperSize && pi.paperSize !== 'auto'
+    ? frameCanvasToPaper(work, pi.paperSize, 900)
+    : work;
+
   const out = $('import-preview-canvas');
-  out.width = base.width;
-  out.height = base.height;
-  out.getContext('2d').drawImage(base, 0, 0);
-  applyFilter(out, pi.filter, pi.contrast);
+  out.width = framed.width;
+  out.height = framed.height;
+  out.getContext('2d').drawImage(framed, 0, 0);
 }
 
 async function commitPendingImport() {
   const pi = state.pendingImport;
   if (!pi) return;
   const scanName = ($('import-scan-name').value || '').trim() || formatScanDefaultName();
-  const { items, targetScanId, filter, contrast, autoCrop, cache } = pi;
+  const { items, targetScanId, filter, paperSize, contrast, autoCrop, cache } = pi;
   closeDialog('dlg-import-preview');
 
   showLoading('Đang tạo bản quét...', `Đang xử lý 0 / ${items.length} trang`, 8);
@@ -566,6 +579,7 @@ async function commitPendingImport() {
         previewBlob: item.blob,
         quad,
         filter,
+        paperSize: paperSize || 'auto',
         contrast,
         rotation: 0,
         needsReview,
@@ -1009,7 +1023,7 @@ async function openFilterEditor(page, batchMode = false) {
 
   const img = await loadImageFromBlob(page.originalBlob);
   // Pre-warp once into a preview base canvas for super responsive slider updates
-  const { warpPerspective, rotateCanvas } = await import('./image-proc.js?v=7');
+  const { warpPerspective, rotateCanvas } = await import('./image-proc.js?v=8');
   let base = warpPerspective(img, page.quad || fullQuad(), 900);
   base = rotateCanvas(base, page.rotation || 0);
   state.filterBaseCanvas = base;
@@ -1022,7 +1036,7 @@ async function openFilterEditor(page, batchMode = false) {
 async function renderFilterStrip() {
   const strip = $('filter-strip');
   strip.innerHTML = '';
-  const { applyFilter } = await import('./image-proc.js?v=7');
+  const { applyFilter } = await import('./image-proc.js?v=8');
   for (const f of FILTER_LIST) {
     const chip = document.createElement('button');
     chip.type = 'button';
@@ -1053,7 +1067,7 @@ async function renderFilterPreview() {
   out.width = base.width;
   out.height = base.height;
   out.getContext('2d').drawImage(base, 0, 0);
-  const { applyFilter } = await import('./image-proc.js?v=7');
+  const { applyFilter } = await import('./image-proc.js?v=8');
   applyFilter(out, state.filterValue, state.filterContrast);
 }
 
@@ -1972,6 +1986,11 @@ function initEvents() {
   bindSegGroup('import-filter-group', (btn) => {
     if (!state.pendingImport) return;
     state.pendingImport.filter = btn.dataset.filter;
+    renderImportPreviewCanvas();
+  });
+  bindSegGroup('import-paper-group', (btn) => {
+    if (!state.pendingImport) return;
+    state.pendingImport.paperSize = btn.dataset.paper;
     renderImportPreviewCanvas();
   });
   $('import-contrast').addEventListener('input', (e) => {
