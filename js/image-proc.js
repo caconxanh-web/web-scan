@@ -383,11 +383,13 @@ export function warpPerspective(img, quad, maxDim = 1600) {
 }
 
 /**
- * Compute a smooth illumination map via downsampled box blur for fast shadow removal.
+ * Compute a smooth per-channel (R, G, B) illumination map via downsampled
+ * local maximum + smoothing pass. Removes BOTH uneven shadows AND warm/cool
+ * lighting color casts so paper becomes pure neutral white like a flatbed scan.
  */
-function estimateBackground(canvas, grid = 32) {
-  const bw = Math.max(8, Math.min(grid, Math.round(canvas.width / 12)));
-  const bh = Math.max(8, Math.min(grid, Math.round(canvas.height / 12)));
+function estimateBackground(canvas, grid = 36) {
+  const bw = Math.max(10, Math.min(grid, Math.round(canvas.width / 16)));
+  const bh = Math.max(10, Math.min(grid, Math.round(canvas.height / 16)));
   const tmp = document.createElement('canvas');
   tmp.width = bw;
   tmp.height = bh;
@@ -396,31 +398,51 @@ function estimateBackground(canvas, grid = 32) {
   const small = tctx.getImageData(0, 0, bw, bh);
   const sd = small.data;
 
-  // Dilate slightly (local max) so dark ink doesn't pull down paper brightness
-  const lum = new Uint8Array(bw * bh);
-  for (let i = 0; i < bw * bh; i++) {
-    const j = i * 4;
-    lum[i] = Math.round(0.299 * sd[j] + 0.587 * sd[j + 1] + 0.114 * sd[j + 2]);
-  }
-  const dil = new Uint8Array(bw * bh);
+  // Local max dilation per channel so dark ink/lines don't pull down paper estimate
+  const dilR = new Float32Array(bw * bh);
+  const dilG = new Float32Array(bw * bh);
+  const dilB = new Float32Array(bw * bh);
   for (let y = 0; y < bh; y++) {
     for (let x = 0; x < bw; x++) {
-      let mx = 0;
+      let mR = 0, mG = 0, mB = 0;
+      for (let dy = -2; dy <= 2; dy++) {
+        const ny = Math.max(0, Math.min(bh - 1, y + dy));
+        for (let dx = -2; dx <= 2; dx++) {
+          const nx = Math.max(0, Math.min(bw - 1, x + dx));
+          const j = (ny * bw + nx) * 4;
+          if (sd[j] > mR) mR = sd[j];
+          if (sd[j + 1] > mG) mG = sd[j + 1];
+          if (sd[j + 2] > mB) mB = sd[j + 2];
+        }
+      }
+      const idx = y * bw + x;
+      dilR[idx] = Math.max(45, mR);
+      dilG[idx] = Math.max(45, mG);
+      dilB[idx] = Math.max(45, mB);
+    }
+  }
+
+  // Smooth the illumination map (3x3 box blur) to prevent halo artifacts
+  for (let y = 0; y < bh; y++) {
+    for (let x = 0; x < bw; x++) {
+      let sR = 0, sG = 0, sB = 0, cnt = 0;
       for (let dy = -1; dy <= 1; dy++) {
         const ny = Math.max(0, Math.min(bh - 1, y + dy));
         for (let dx = -1; dx <= 1; dx++) {
           const nx = Math.max(0, Math.min(bw - 1, x + dx));
-          const v = lum[ny * bw + nx];
-          if (v > mx) mx = v;
+          const idx = ny * bw + nx;
+          sR += dilR[idx];
+          sG += dilG[idx];
+          sB += dilB[idx];
+          cnt++;
         }
       }
-      dil[y * bw + x] = Math.max(40, mx);
+      const j = (y * bw + x) * 4;
+      sd[j] = Math.round(sR / cnt);
+      sd[j + 1] = Math.round(sG / cnt);
+      sd[j + 2] = Math.round(sB / cnt);
+      sd[j + 3] = 255;
     }
-  }
-  for (let i = 0; i < bw * bh; i++) {
-    const j = i * 4;
-    const v = dil[i];
-    sd[j] = v; sd[j + 1] = v; sd[j + 2] = v; sd[j + 3] = 255;
   }
   tctx.putImageData(small, 0, 0);
 
@@ -433,6 +455,28 @@ function estimateBackground(canvas, grid = 32) {
   bctx.imageSmoothingQuality = 'high';
   bctx.drawImage(tmp, 0, 0, canvas.width, canvas.height);
   return bctx.getImageData(0, 0, canvas.width, canvas.height).data;
+}
+
+/**
+ * Lightweight 3x3 unsharp mask to make handwriting and printed text crisp.
+ */
+function sharpenImageData(data, w, h, amount = 0.42) {
+  const src = new Uint8ClampedArray(data);
+  const stride = w * 4;
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * stride;
+    for (let x = 1; x < w - 1; x++) {
+      const i = row + x * 4;
+      // Skip pure white background pixels for speed & zero noise
+      if (src[i] >= 250 && src[i + 1] >= 250 && src[i + 2] >= 250) continue;
+      for (let c = 0; c < 3; c++) {
+        const idx = i + c;
+        const center = src[idx];
+        const avg = (src[idx - 4] + src[idx + 4] + src[idx - stride] + src[idx + stride]) * 0.25;
+        data[idx] = clampByte(center + (center - avg) * amount);
+      }
+    }
+  }
 }
 
 function clampByte(v) {
@@ -449,10 +493,14 @@ export function applyFilter(canvas, filter = 'document', contrast = 0) {
   const imgData = ctx.getImageData(0, 0, w, h);
   const d = imgData.data;
 
-  const needBg = filter === 'document' || filter === 'bw' || filter === 'whiteboard';
-  const bg = needBg ? estimateBackground(canvas, filter === 'whiteboard' ? 28 : 34) : null;
+  const needBg = filter === 'document' || filter === 'bw' || filter === 'whiteboard' || filter === 'grayscale';
+  const bg = needBg ? estimateBackground(canvas, filter === 'whiteboard' ? 28 : 36) : null;
 
   const cFactor = Math.pow((contrast + 100) / 100, 1.8);
+  // White-point & black-point for true scanner look (affected gently by contrast slider)
+  const docWhitePt = Math.max(175, Math.min(242, 220 - contrast * 0.45));
+  const docBlackPt = Math.max(0, Math.min(75, 22 + contrast * 0.25));
+  const docSpan = Math.max(1, docWhitePt - docBlackPt);
 
   for (let i = 0; i < d.length; i += 4) {
     let r = d[i];
@@ -460,53 +508,81 @@ export function applyFilter(canvas, filter = 'document', contrast = 0) {
     let b = d[i + 2];
 
     if (filter === 'document') {
-      const illum = Math.max(55, bg[i]);
-      const gain = Math.min(2.6, 248 / illum);
-      r = clampByte(r * gain);
-      g = clampByte(g * gain);
-      b = clampByte(b * gain);
-      // Slight gentle curve to brighten near-white paper cleanly while keeping ink
-      r = clampByte((r - 128) * 1.15 + 136);
-      g = clampByte((g - 128) * 1.15 + 136);
-      b = clampByte((b - 128) * 1.15 + 136);
+      // Per-channel shadow & color-cast removal (neutralizes yellow/warm/cool light)
+      r = Math.min(255, (r * 255) / Math.max(45, bg[i]));
+      g = Math.min(255, (g * 255) / Math.max(45, bg[i + 1]));
+      b = Math.min(255, (b * 255) / Math.max(45, bg[i + 2]));
+
+      // Levels stretch: snap paper background cleanly to pure #FFFFFF
+      r = Math.max(0, Math.min(1, (r - docBlackPt) / docSpan));
+      g = Math.max(0, Math.min(1, (g - docBlackPt) / docSpan));
+      b = Math.max(0, Math.min(1, (b - docBlackPt) / docSpan));
+
+      // Gamma curve to deepen ink strokes & keep faint lines clean
+      r = Math.pow(r, 1.32) * 255;
+      g = Math.pow(g, 1.32) * 255;
+      b = Math.pow(b, 1.32) * 255;
+
+      // Mild saturation boost so blue/red pen ink pops while white stays pure white
+      const avg = (r + g + b) / 3;
+      if (avg < 245) {
+        r = clampByte(avg + (r - avg) * 1.22);
+        g = clampByte(avg + (g - avg) * 1.22);
+        b = clampByte(avg + (b - avg) * 1.22);
+      } else {
+        r = g = b = 255;
+      }
     } else if (filter === 'whiteboard') {
-      const illum = Math.max(50, bg[i]);
-      const gain = Math.min(3.0, 255 / illum);
-      r = clampByte(r * gain);
-      g = clampByte(g * gain);
-      b = clampByte(b * gain);
+      r = Math.min(255, (r * 255) / Math.max(45, bg[i]));
+      g = Math.min(255, (g * 255) / Math.max(45, bg[i + 1]));
+      b = Math.min(255, (b * 255) / Math.max(45, bg[i + 2]));
       const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      if (lum > 195) {
+      if (lum > 192) {
         r = 255; g = 255; b = 255;
       } else {
-        r = clampByte((r - 128) * 1.35 + 128);
-        g = clampByte((g - 128) * 1.35 + 128);
-        b = clampByte((b - 128) * 1.35 + 128);
+        r = clampByte((r - 128) * 1.42 + 124);
+        g = clampByte((g - 128) * 1.42 + 124);
+        b = clampByte((b - 128) * 1.42 + 124);
       }
     } else if (filter === 'vivid') {
-      r = clampByte((r - 128) * 1.2 + 132);
-      g = clampByte((g - 128) * 1.2 + 132);
-      b = clampByte((b - 128) * 1.2 + 132);
+      r = clampByte((r - 128) * 1.24 + 132);
+      g = clampByte((g - 128) * 1.24 + 132);
+      b = clampByte((b - 128) * 1.24 + 132);
       const avg = (r + g + b) / 3;
-      r = clampByte(avg + (r - avg) * 1.28);
-      g = clampByte(avg + (g - avg) * 1.28);
-      b = clampByte(avg + (b - avg) * 1.28);
+      r = clampByte(avg + (r - avg) * 1.32);
+      g = clampByte(avg + (g - avg) * 1.32);
+      b = clampByte(avg + (b - avg) * 1.32);
     } else if (filter === 'grayscale') {
-      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      r = g = b = clampByte((lum - 128) * 1.12 + 134);
+      // Shadow-free grayscale scan
+      const nr = Math.min(255, (r * 255) / Math.max(45, bg[i]));
+      const ng = Math.min(255, (g * 255) / Math.max(45, bg[i + 1]));
+      const nb = Math.min(255, (b * 255) / Math.max(45, bg[i + 2]));
+      const lum = 0.299 * nr + 0.587 * ng + 0.114 * nb;
+      const stretched = Math.max(0, Math.min(1, (lum - docBlackPt) / docSpan));
+      r = g = b = clampByte(Math.pow(stretched, 1.35) * 255);
     } else if (filter === 'bw') {
-      const illum = Math.max(55, bg[i]);
-      const lum = (0.299 * r + 0.587 * g + 0.114 * b) * (245 / illum);
-      const t = 178 - contrast * 0.65;
-      const v = lum > t ? 255 : Math.max(0, Math.round((lum / t) * 70));
-      r = g = b = v;
+      // Crisp anti-aliased black & white photocopy/scan look
+      const nr = Math.min(255, (r * 255) / Math.max(45, bg[i]));
+      const ng = Math.min(255, (g * 255) / Math.max(45, bg[i + 1]));
+      const nb = Math.min(255, (b * 255) / Math.max(45, bg[i + 2]));
+      const lum = 0.299 * nr + 0.587 * ng + 0.114 * nb;
+      const hi = Math.max(150, Math.min(230, 198 - contrast * 0.55));
+      const lo = Math.max(60, hi - 58);
+      if (lum >= hi) {
+        r = g = b = 255;
+      } else if (lum <= lo) {
+        r = g = b = 0;
+      } else {
+        const t = (lum - lo) / (hi - lo);
+        r = g = b = clampByte(t * t * 255);
+      }
     } else if (filter === 'photo') {
       r = clampByte((r - 128) * 1.06 + 130);
       g = clampByte((g - 128) * 1.06 + 130);
       b = clampByte((b - 128) * 1.06 + 130);
     }
 
-    if (contrast !== 0 && filter !== 'bw') {
+    if (contrast !== 0 && filter !== 'bw' && filter !== 'document' && filter !== 'grayscale') {
       r = clampByte((r - 128) * cFactor + 128);
       g = clampByte((g - 128) * cFactor + 128);
       b = clampByte((b - 128) * cFactor + 128);
@@ -515,6 +591,11 @@ export function applyFilter(canvas, filter = 'document', contrast = 0) {
     d[i] = r;
     d[i + 1] = g;
     d[i + 2] = b;
+  }
+
+  // Subtle unsharp mask for razor-sharp scanned text
+  if ((filter === 'document' || filter === 'whiteboard' || filter === 'grayscale') && w > 240 && h > 240) {
+    sharpenImageData(d, w, h, filter === 'document' ? 0.45 : 0.35);
   }
 
   ctx.putImageData(imgData, 0, 0);
