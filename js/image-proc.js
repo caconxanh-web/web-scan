@@ -125,6 +125,30 @@ export function findDocumentQuad(source) {
     return { quad: fullQuad(), confidence: 0.4 };
   }
 
+  // Morphological opening (3x3 erode -> dilate) to break edge noise and desk speckles
+  const eroded = new Uint8Array(w * h);
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const i = row + x;
+      if (mask[i] && mask[i - 1] && mask[i + 1] && mask[i - w] && mask[i + w] &&
+          mask[i - w - 1] && mask[i - w + 1] && mask[i + w - 1] && mask[i + w + 1]) {
+        eroded[i] = 1;
+      }
+    }
+  }
+  const cleanMask = new Uint8Array(w * h);
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const i = row + x;
+      if (eroded[i] || eroded[i - 1] || eroded[i + 1] || eroded[i - w] || eroded[i + w] ||
+          eroded[i - w - 1] || eroded[i - w + 1] || eroded[i + w - 1] || eroded[i + w + 1]) {
+        cleanMask[i] = 1;
+      }
+    }
+  }
+
   // Keep largest 4-connected component (BFS) to ignore small specular glares
   const visited = new Uint8Array(w * h);
   let bestPixels = [];
@@ -132,7 +156,7 @@ export function findDocumentQuad(source) {
   for (let y = 1; y < h - 1; y++) {
     for (let x = 1; x < w - 1; x++) {
       const idx = y * w + x;
-      if (!mask[idx] || visited[idx]) continue;
+      if (!cleanMask[idx] || visited[idx]) continue;
       const comp = [];
       stack.push(idx);
       visited[idx] = 1;
@@ -142,10 +166,10 @@ export function findDocumentQuad(source) {
         const cx = cur % w;
         const cy = (cur / w) | 0;
         const nbs = [cur - 1, cur + 1, cur - w, cur + w];
-        if (cx > 0 && mask[nbs[0]] && !visited[nbs[0]]) { visited[nbs[0]] = 1; stack.push(nbs[0]); }
-        if (cx < w - 1 && mask[nbs[1]] && !visited[nbs[1]]) { visited[nbs[1]] = 1; stack.push(nbs[1]); }
-        if (cy > 0 && mask[nbs[2]] && !visited[nbs[2]]) { visited[nbs[2]] = 1; stack.push(nbs[2]); }
-        if (cy < h - 1 && mask[nbs[3]] && !visited[nbs[3]]) { visited[nbs[3]] = 1; stack.push(nbs[3]); }
+        if (cx > 0 && cleanMask[nbs[0]] && !visited[nbs[0]]) { visited[nbs[0]] = 1; stack.push(nbs[0]); }
+        if (cx < w - 1 && cleanMask[nbs[1]] && !visited[nbs[1]]) { visited[nbs[1]] = 1; stack.push(nbs[1]); }
+        if (cy > 0 && cleanMask[nbs[2]] && !visited[nbs[2]]) { visited[nbs[2]] = 1; stack.push(nbs[2]); }
+        if (cy < h - 1 && cleanMask[nbs[3]] && !visited[nbs[3]]) { visited[nbs[3]] = 1; stack.push(nbs[3]); }
       }
       if (comp.length > bestPixels.length) bestPixels = comp;
     }
@@ -155,40 +179,153 @@ export function findDocumentQuad(source) {
     return { quad: fullQuad(), confidence: 0.35 };
   }
 
-  // Extract extreme corners using (x+y) and (x-y) projections on the largest component
-  let tl = bestPixels[0], br = bestPixels[0], tr = bestPixels[0], bl = bestPixels[0];
-  let minSum = Infinity, maxSum = -Infinity, minDiff = Infinity, maxDiff = -Infinity;
+  // Build binary mask of ONLY the winning paper component
+  const paper = new Uint8Array(w * h);
+  let minX = w, maxX = 0, minY = h, maxY = 0;
   for (let i = 0; i < bestPixels.length; i++) {
     const idx = bestPixels[i];
+    paper[idx] = 1;
     const x = idx % w;
     const y = (idx / w) | 0;
-    const sum = x + y;
-    const diff = x - y;
-    if (sum < minSum) { minSum = sum; tl = { x, y }; }
-    if (sum > maxSum) { maxSum = sum; br = { x, y }; }
-    if (diff > maxDiff) { maxDiff = diff; tr = { x, y }; }
-    if (diff < minDiff) { minDiff = diff; bl = { x, y }; }
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
   }
 
-  const quad = [
-    { x: clamp01(tl.x / w), y: clamp01(tl.y / h) },
-    { x: clamp01(tr.x / w), y: clamp01(tr.y / h) },
-    { x: clamp01(br.x / w), y: clamp01(br.y / h) },
-    { x: clamp01(bl.x / w), y: clamp01(bl.y / h) }
-  ];
+  // Robust straight-line fit along each of the 4 sides (ignores bent/noisy corners)
+  const fitHorizontalEdge = (isTop) => {
+    const pts = [];
+    const spanX = maxX - minX;
+    const x0 = Math.round(minX + spanX * 0.14);
+    const x1 = Math.round(maxX - spanX * 0.14);
+    for (let x = x0; x <= x1; x++) {
+      if (isTop) {
+        for (let y = minY; y <= maxY; y++) {
+          if (paper[y * w + x]) { pts.push({ x, y }); break; }
+        }
+      } else {
+        for (let y = maxY; y >= minY; y--) {
+          if (paper[y * w + x]) { pts.push({ x, y }); break; }
+        }
+      }
+    }
+    return robustLineYX(pts);
+  };
+
+  const fitVerticalEdge = (isLeft) => {
+    const pts = [];
+    const spanY = maxY - minY;
+    const y0 = Math.round(minY + spanY * 0.14);
+    const y1 = Math.round(maxY - spanY * 0.14);
+    for (let y = y0; y <= y1; y++) {
+      if (isLeft) {
+        for (let x = minX; x <= maxX; x++) {
+          if (paper[y * w + x]) { pts.push({ x, y }); break; }
+        }
+      } else {
+        for (let x = maxX; x >= minX; x--) {
+          if (paper[y * w + x]) { pts.push({ x, y }); break; }
+        }
+      }
+    }
+    return robustLineXY(pts);
+  };
+
+  const topLine = fitHorizontalEdge(true);    // y = a*x + b
+  const botLine = fitHorizontalEdge(false);   // y = a*x + b
+  const leftLine = fitVerticalEdge(true);     // x = c*y + d
+  const rightLine = fitVerticalEdge(false);   // x = c*y + d
+
+  let quad;
+  if (topLine && botLine && leftLine && rightLine) {
+    const intersectHV = (hL, vL) => {
+      // y = a*x + b, x = c*y + d => y = (a*d + b) / (1 - a*c)
+      const denom = 1 - hL.a * vL.c;
+      if (Math.abs(denom) < 1e-4) return null;
+      const y = (hL.a * vL.d + hL.b) / denom;
+      const x = vL.c * y + vL.d;
+      return { x, y };
+    };
+    const tl = intersectHV(topLine, leftLine);
+    const tr = intersectHV(topLine, rightLine);
+    const br = intersectHV(botLine, rightLine);
+    const bl = intersectHV(botLine, leftLine);
+    if (tl && tr && br && bl) {
+      quad = [tl, tr, br, bl].map((p) => ({ x: clamp01(p.x / w), y: clamp01(p.y / h) }));
+    }
+  }
+
+  // Fallback to extreme projections if line fitting failed
+  if (!quad) {
+    let tl = { x: minX, y: minY }, br = { x: maxX, y: maxY }, tr = { x: maxX, y: minY }, bl = { x: minX, y: maxY };
+    let minSum = Infinity, maxSum = -Infinity, minDiff = Infinity, maxDiff = -Infinity;
+    for (let i = 0; i < bestPixels.length; i++) {
+      const idx = bestPixels[i];
+      const x = idx % w;
+      const y = (idx / w) | 0;
+      const sum = x + y;
+      const diff = x - y;
+      if (sum < minSum) { minSum = sum; tl = { x, y }; }
+      if (sum > maxSum) { maxSum = sum; br = { x, y }; }
+      if (diff > maxDiff) { maxDiff = diff; tr = { x, y }; }
+      if (diff < minDiff) { minDiff = diff; bl = { x, y }; }
+    }
+    quad = [tl, tr, br, bl].map((p) => ({ x: clamp01(p.x / w), y: clamp01(p.y / h) }));
+  }
+
+  // Gentle inward pull (0.7%) for edges sitting inside the frame to trim dark border hairlines
+  const cx = (quad[0].x + quad[1].x + quad[2].x + quad[3].x) / 4;
+  const cy = (quad[0].y + quad[1].y + quad[2].y + quad[3].y) / 4;
+  quad = quad.map((p) => ({
+    x: p.x > 0.015 && p.x < 0.985 ? clamp01(p.x + (cx - p.x) * 0.014) : p.x,
+    y: p.y > 0.015 && p.y < 0.985 ? clamp01(p.y + (cy - p.y) * 0.014) : p.y
+  }));
 
   // Sanity check quad area vs component area
   const qArea = quadArea(quad);
   const compRatio = bestPixels.length / (w * h);
   const rectangularity = qArea > 0 ? compRatio / qArea : 0;
   let confidence = 0.5;
-  if (qArea > 0.12 && qArea < 0.96 && rectangularity > 0.62 && rectangularity < 1.15) {
-    confidence = Math.min(0.95, 0.55 + (contrast / 120) * 0.25 + (rectangularity - 0.6) * 0.4);
+  if (qArea > 0.12 && qArea < 0.96 && rectangularity > 0.65 && rectangularity < 1.18) {
+    confidence = Math.min(0.96, 0.58 + (contrast / 120) * 0.25 + (rectangularity - 0.65) * 0.4);
   } else {
-    confidence = 0.42;
+    confidence = 0.45;
   }
 
   return { quad, confidence };
+}
+
+/**
+ * Robust 2-pass IRLS-style linear fit y = a*x + b that rejects corner/shadow outliers.
+ */
+function robustLineYX(pts) {
+  if (pts.length < 8) return null;
+  const fit = (arr) => {
+    let sx = 0, sy = 0, sxx = 0, sxy = 0;
+    const n = arr.length;
+    for (let i = 0; i < n; i++) { sx += arr[i].x; sy += arr[i].y; sxx += arr[i].x * arr[i].x; sxy += arr[i].x * arr[i].y; }
+    const denom = n * sxx - sx * sx;
+    if (Math.abs(denom) < 1e-6) return null;
+    const a = (n * sxy - sx * sy) / denom;
+    const b = (sy - a * sx) / n;
+    return { a, b };
+  };
+  let line = fit(pts);
+  if (!line) return null;
+  const residuals = pts.map((p) => ({ p, r: Math.abs(p.y - (line.a * p.x + line.b)) })).sort((u, v) => u.r - v.r);
+  const keep = residuals.slice(0, Math.max(8, Math.floor(residuals.length * 0.72))).map((o) => o.p);
+  return fit(keep) || line;
+}
+
+/**
+ * Robust 2-pass linear fit x = c*y + d that rejects corner/shadow outliers.
+ */
+function robustLineXY(pts) {
+  if (pts.length < 8) return null;
+  const swapped = pts.map((p) => ({ x: p.y, y: p.x }));
+  const line = robustLineYX(swapped);
+  return line ? { c: line.a, d: line.b } : null;
 }
 
 function clamp01(v) {
