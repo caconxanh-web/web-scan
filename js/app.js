@@ -346,9 +346,15 @@ async function openScan(scanId) {
 // ============================================================
 async function handleFilesImport(fileList, targetScanId = null) {
   if (!fileList || !fileList.length) return;
-  const items = await importFilesToBlobs(fileList, (name, err) => {
-    showToast(`${name}: ${err.message || 'Import error'}`, { duration: 5000 });
-  });
+  const items = await importFilesToBlobs(
+    fileList,
+    (name, err) => {
+      showToast(`${name}: ${err.message || 'Import error'}`, { duration: 5000 });
+    },
+    (msg) => {
+      showToast(msg, { duration: 4000 });
+    }
+  );
   if (!items.length) return;
 
   // Replace single page flow
