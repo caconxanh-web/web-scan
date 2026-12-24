@@ -152,24 +152,29 @@ async function importHeicAsBlob(file, onProgress) {
 
   // Normalize to a clean Blob so decoders don't trip on odd MIME metadata
   const cleanBlob = new Blob([await file.arrayBuffer()], { type: 'image/heic' });
+  const errors = [];
 
   // 2. Prefer modern `heic-to` (latest libheif, supports iOS 17/18/19 HEIC files)
   onProgress?.(`HEIC → JPG: ${file.name}`);
   try {
     await loadScriptWithFallback([
-      'https://cdn.jsdelivr.net/npm/heic-to/dist/iife/heic-to.js',
-      'https://unpkg.com/heic-to/dist/iife/heic-to.js'
+      'https://cdn.jsdelivr.net/npm/heic-to@1.6.7/dist/iife/heic-to.js',
+      'https://unpkg.com/heic-to@1.6.7/dist/iife/heic-to.js'
     ]);
-    if (window.HeicTo && typeof window.HeicTo.heicTo === 'function') {
-      const converted = await window.HeicTo.heicTo({
+    const converter = window.HeicTo?.heicTo || window.heicTo;
+    if (typeof converter === 'function') {
+      const converted = await converter({
         blob: cleanBlob,
         type: 'image/jpeg',
         quality: 0.92
       });
       if (converted) return { blob: converted, isAlreadyFlat: false };
+    } else {
+      errors.push('heic-to global not found');
     }
   } catch (err) {
     console.warn('heic-to decode failed, trying heic2any fallback:', err);
+    errors.push(`heic-to: ${err?.message || err}`);
   }
 
   // 3. Secondary fallback: heic2any@0.0.4
@@ -186,13 +191,16 @@ async function importHeicAsBlob(file, onProgress) {
       });
       const out = Array.isArray(converted) ? converted[0] : converted;
       if (out) return { blob: out, isAlreadyFlat: false };
+    } else {
+      errors.push('heic2any global not found');
     }
   } catch (err) {
     console.warn('heic2any fallback failed:', err);
+    errors.push(`heic2any: ${err?.message || err}`);
   }
 
   throw new Error(
-    'Trình duyệt không giải mã được ảnh HEIC đời mới này. Hãy mở trang bằng Safari (iPhone/Mac) hoặc đổi sang JPG trước khi tải lên.'
+    `Không giải mã được HEIC (${errors.join(' | ')}). Bạn hãy thử mở bằng Safari hoặc chuyển sang JPG.`
   );
 }
 
