@@ -262,8 +262,35 @@ async function renderHomeList() {
     title.textContent = scan.title;
     const meta = document.createElement('div');
     meta.className = 'scan-row-meta';
-    meta.textContent = `${state.t('pagesLabel', scan.pageCount || 0)}, ${formatDateShort(scan.updatedAt, state.settings.lang)}`;
+    const metaText = document.createElement('span');
+    metaText.textContent = `${state.t('pagesLabel', scan.pageCount || 0)}, ${formatDateShort(scan.updatedAt, state.settings.lang)}`;
+    meta.appendChild(metaText);
+    if (scan.exportedAt) {
+      const doneBadge = document.createElement('span');
+      doneBadge.className = 'scan-exported-badge';
+      doneBadge.textContent = '✓ Đã tải';
+      meta.appendChild(doneBadge);
+    }
     info.append(title, meta);
+
+    const actions = document.createElement('div');
+    actions.className = 'scan-row-actions';
+
+    if (scan.exportedAt) {
+      const delBtn = document.createElement('button');
+      delBtn.className = 'pill-btn pill-sm pill-danger';
+      delBtn.type = 'button';
+      delBtn.textContent = state.t('delete');
+      delBtn.onclick = async (e) => {
+        e.stopPropagation();
+        if (confirm(`${state.t('moreScanDelete')}: "${scan.title}"?`)) {
+          await deleteScan(scan.id);
+          showToast(state.t('scanDeleted'));
+          await refreshHome();
+        }
+      };
+      actions.appendChild(delBtn);
+    }
 
     const moreBtn = document.createElement('button');
     moreBtn.className = 'pill-btn pill-sm';
@@ -294,8 +321,9 @@ async function renderHomeList() {
         }
       }
     };
+    actions.appendChild(moreBtn);
 
-    row.append(thumb, info, moreBtn);
+    row.append(thumb, info, actions);
     row.onclick = () => openScan(scan.id);
     row.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') openScan(scan.id); };
     listEl.appendChild(row);
@@ -2026,8 +2054,15 @@ function initEvents() {
   bindSegGroup('export-size-group');
   $('btn-export-create').onclick = runExport;
   $('btn-export-cancel').onclick = () => { state.exportCancelRequested = true; };
-  $('btn-ready-save').onclick = () => {
+  const markCurrentScanExported = async () => {
+    if (!state.currentScan) return;
+    state.currentScan.exportedAt = Date.now();
+    await putScan(state.currentScan);
+  };
+  $('btn-ready-save').onclick = async () => {
     state.readyFiles.forEach((f) => downloadBlob(f.blob, f.name));
+    await markCurrentScanExported();
+    showToast('Đã tải về. Bạn có thể bấm Xóa để dọn gọn.');
   };
   $('btn-ready-share').onclick = async () => {
     try {
@@ -2037,9 +2072,22 @@ function initEvents() {
       } else {
         state.readyFiles.forEach((f) => downloadBlob(f.blob, f.name));
       }
+      await markCurrentScanExported();
     } catch (err) {
       if (err?.name !== 'AbortError') showToast(err.message || 'Share failed');
     }
+  };
+  $('btn-ready-delete').onclick = async () => {
+    if (!state.currentScan) return closeDialog('dlg-export-ready');
+    if (!confirm(`${state.t('moreScanDelete')}: "${state.currentScan.title}"?`)) return;
+    const id = state.currentScan.id;
+    closeDialog('dlg-export-ready');
+    await deleteScan(id);
+    state.currentScan = null;
+    state.pages = [];
+    showToast(state.t('scanDeleted'));
+    await refreshHome();
+    showView('home');
   };
 
   // Import preview modal
