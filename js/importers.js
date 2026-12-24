@@ -150,20 +150,50 @@ async function importHeicAsBlob(file, onProgress) {
     return { blob: nativeBlob, isAlreadyFlat: false };
   }
 
-  // 2. Fallback to heic2any for Chrome/Firefox/Edge/Android
+  // Normalize to a clean Blob so decoders don't trip on odd MIME metadata
+  const cleanBlob = new Blob([await file.arrayBuffer()], { type: 'image/heic' });
+
+  // 2. Prefer modern `heic-to` (latest libheif, supports iOS 17/18/19 HEIC files)
   onProgress?.(`HEIC → JPG: ${file.name}`);
-  await loadScriptWithFallback([
-    'https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js',
-    'https://unpkg.com/heic2any@0.0.4/dist/heic2any.min.js'
-  ]);
-  if (!window.heic2any) throw new Error('HEIC converter unavailable offline.');
-  const converted = await window.heic2any({
-    blob: file,
-    toType: 'image/jpeg',
-    quality: 0.92
-  });
-  const out = Array.isArray(converted) ? converted[0] : converted;
-  return { blob: out, isAlreadyFlat: false };
+  try {
+    await loadScriptWithFallback([
+      'https://cdn.jsdelivr.net/npm/heic-to/dist/iife/heic-to.js',
+      'https://unpkg.com/heic-to/dist/iife/heic-to.js'
+    ]);
+    if (window.HeicTo && typeof window.HeicTo.heicTo === 'function') {
+      const converted = await window.HeicTo.heicTo({
+        blob: cleanBlob,
+        type: 'image/jpeg',
+        quality: 0.92
+      });
+      if (converted) return { blob: converted, isAlreadyFlat: false };
+    }
+  } catch (err) {
+    console.warn('heic-to decode failed, trying heic2any fallback:', err);
+  }
+
+  // 3. Secondary fallback: heic2any@0.0.4
+  try {
+    await loadScriptWithFallback([
+      'https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js',
+      'https://unpkg.com/heic2any@0.0.4/dist/heic2any.min.js'
+    ]);
+    if (window.heic2any) {
+      const converted = await window.heic2any({
+        blob: cleanBlob,
+        toType: 'image/jpeg',
+        quality: 0.92
+      });
+      const out = Array.isArray(converted) ? converted[0] : converted;
+      if (out) return { blob: out, isAlreadyFlat: false };
+    }
+  } catch (err) {
+    console.warn('heic2any fallback failed:', err);
+  }
+
+  throw new Error(
+    'Trình duyệt không giải mã được ảnh HEIC đời mới này. Hãy mở trang bằng Safari (iPhone/Mac) hoặc đổi sang JPG trước khi tải lên.'
+  );
 }
 
 /**
