@@ -1,0 +1,703 @@
+/**
+ * Pure-JS client-side document image processing:
+ * - Automatic paper 4-corner detection
+ * - Perspective homography warp
+ * - Adaptive shadow removal & document filters
+ * - Rotation, blur variance check, frame stability check
+ * - Two-up A4 page composition (e.g. front & back of ID card)
+ */
+
+export const FILTER_LIST = [
+  { id: 'document', label: 'Document' },
+  { id: 'original', label: 'Original' },
+  { id: 'vivid', label: 'Vivid' },
+  { id: 'grayscale', label: 'Grayscale' },
+  { id: 'bw', label: 'Black & white' },
+  { id: 'whiteboard', label: 'Whiteboard' },
+  { id: 'photo', label: 'Photo' }
+];
+
+export function loadImageFromBlob(blob) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(img);
+    };
+    img.onerror = (err) => {
+      URL.revokeObjectURL(url);
+      reject(err);
+    };
+    img.src = url;
+  });
+}
+
+export function canvasToBlob(canvas, type = 'image/jpeg', quality = 0.88) {
+  return new Promise((resolve) => canvas.toBlob(resolve, type, quality));
+}
+
+export function fullQuad() {
+  return [
+    { x: 0, y: 0 },
+    { x: 1, y: 0 },
+    { x: 1, y: 1 },
+    { x: 0, y: 1 }
+  ];
+}
+
+/**
+ * Downscale a source (Image | Video | Canvas) into a small working canvas.
+ */
+function sampleToCanvas(source, maxDim = 240) {
+  const sw = source.videoWidth || source.naturalWidth || source.width;
+  const sh = source.videoHeight || source.naturalHeight || source.height;
+  if (!sw || !sh) return null;
+  const scale = Math.min(1, maxDim / Math.max(sw, sh));
+  const w = Math.max(16, Math.round(sw * scale));
+  const h = Math.max(16, Math.round(sh * scale));
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(source, 0, 0, w, h);
+  return { canvas: c, ctx, w, h };
+}
+
+/**
+ * Compute grayscale luminance array.
+ */
+function toGray(imageData) {
+  const d = imageData.data;
+  const n = imageData.width * imageData.height;
+  const gray = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const j = i * 4;
+    gray[i] = 0.299 * d[j] + 0.587 * d[j + 1] + 0.114 * d[j + 2];
+  }
+  return gray;
+}
+
+/**
+ * Detect a bright rectangular sheet of paper against a darker background (desk/table).
+ * Returns normalized corners [{x,y} x4] in TL, TR, BR, BL order plus confidence (0..1).
+ */
+export function findDocumentQuad(source) {
+  const sample = sampleToCanvas(source, 220);
+  if (!sample) return { quad: fullQuad(), confidence: 0 };
+  const { ctx, w, h } = sample;
+  const imgData = ctx.getImageData(0, 0, w, h);
+  const gray = toGray(imgData);
+
+  // Estimate border brightness (desk) vs center brightness (paper)
+  const borderSamples = [];
+  for (let x = 0; x < w; x += 2) {
+    borderSamples.push(gray[x], gray[(h - 1) * w + x]);
+  }
+  for (let y = 0; y < h; y += 2) {
+    borderSamples.push(gray[y * w], gray[y * w + (w - 1)]);
+  }
+  borderSamples.sort((a, b) => a - b);
+  const borderMed = borderSamples[Math.floor(borderSamples.length * 0.5)] || 100;
+
+  // Otsu-like adaptive threshold biased between border and upper percentile
+  const sorted = Array.from(gray).sort((a, b) => a - b);
+  const p85 = sorted[Math.floor(sorted.length * 0.85)] || 200;
+  const contrast = p85 - borderMed;
+
+  if (contrast < 22) {
+    // Low contrast — likely already cropped tightly or bright desk
+    return { quad: fullQuad(), confidence: 0.45 };
+  }
+
+  const thresh = borderMed + contrast * 0.48;
+  const mask = new Uint8Array(w * h);
+  let brightCount = 0;
+  for (let i = 0; i < w * h; i++) {
+    if (gray[i] >= thresh) {
+      mask[i] = 1;
+      brightCount++;
+    }
+  }
+
+  const fillRatio = brightCount / (w * h);
+  if (fillRatio < 0.08 || fillRatio > 0.94) {
+    return { quad: fullQuad(), confidence: 0.4 };
+  }
+
+  // Keep largest 4-connected component (BFS) to ignore small specular glares
+  const visited = new Uint8Array(w * h);
+  let bestPixels = [];
+  const stack = [];
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const idx = y * w + x;
+      if (!mask[idx] || visited[idx]) continue;
+      const comp = [];
+      stack.push(idx);
+      visited[idx] = 1;
+      while (stack.length) {
+        const cur = stack.pop();
+        comp.push(cur);
+        const cx = cur % w;
+        const cy = (cur / w) | 0;
+        const nbs = [cur - 1, cur + 1, cur - w, cur + w];
+        if (cx > 0 && mask[nbs[0]] && !visited[nbs[0]]) { visited[nbs[0]] = 1; stack.push(nbs[0]); }
+        if (cx < w - 1 && mask[nbs[1]] && !visited[nbs[1]]) { visited[nbs[1]] = 1; stack.push(nbs[1]); }
+        if (cy > 0 && mask[nbs[2]] && !visited[nbs[2]]) { visited[nbs[2]] = 1; stack.push(nbs[2]); }
+        if (cy < h - 1 && mask[nbs[3]] && !visited[nbs[3]]) { visited[nbs[3]] = 1; stack.push(nbs[3]); }
+      }
+      if (comp.length > bestPixels.length) bestPixels = comp;
+    }
+  }
+
+  if (bestPixels.length < w * h * 0.07) {
+    return { quad: fullQuad(), confidence: 0.35 };
+  }
+
+  // Extract extreme corners using (x+y) and (x-y) projections on the largest component
+  let tl = bestPixels[0], br = bestPixels[0], tr = bestPixels[0], bl = bestPixels[0];
+  let minSum = Infinity, maxSum = -Infinity, minDiff = Infinity, maxDiff = -Infinity;
+  for (let i = 0; i < bestPixels.length; i++) {
+    const idx = bestPixels[i];
+    const x = idx % w;
+    const y = (idx / w) | 0;
+    const sum = x + y;
+    const diff = x - y;
+    if (sum < minSum) { minSum = sum; tl = { x, y }; }
+    if (sum > maxSum) { maxSum = sum; br = { x, y }; }
+    if (diff > maxDiff) { maxDiff = diff; tr = { x, y }; }
+    if (diff < minDiff) { minDiff = diff; bl = { x, y }; }
+  }
+
+  const quad = [
+    { x: clamp01(tl.x / w), y: clamp01(tl.y / h) },
+    { x: clamp01(tr.x / w), y: clamp01(tr.y / h) },
+    { x: clamp01(br.x / w), y: clamp01(br.y / h) },
+    { x: clamp01(bl.x / w), y: clamp01(bl.y / h) }
+  ];
+
+  // Sanity check quad area vs component area
+  const qArea = quadArea(quad);
+  const compRatio = bestPixels.length / (w * h);
+  const rectangularity = qArea > 0 ? compRatio / qArea : 0;
+  let confidence = 0.5;
+  if (qArea > 0.12 && qArea < 0.96 && rectangularity > 0.62 && rectangularity < 1.15) {
+    confidence = Math.min(0.95, 0.55 + (contrast / 120) * 0.25 + (rectangularity - 0.6) * 0.4);
+  } else {
+    confidence = 0.42;
+  }
+
+  return { quad, confidence };
+}
+
+function clamp01(v) {
+  return Math.max(0, Math.min(1, v));
+}
+
+export function quadArea(q) {
+  let a = 0;
+  for (let i = 0; i < 4; i++) {
+    const j = (i + 1) % 4;
+    a += q[i].x * q[j].y - q[j].x * q[i].y;
+  }
+  return Math.abs(a) * 0.5;
+}
+
+/**
+ * Compute Laplacian variance (sharpness measure).
+ * Higher is sharper; below ~90 is generally blurry for documents.
+ */
+export function computeBlurScore(source) {
+  const sample = sampleToCanvas(source, 320);
+  if (!sample) return 999;
+  const { ctx, w, h } = sample;
+  const gray = toGray(ctx.getImageData(0, 0, w, h));
+  let sum = 0;
+  let sumSq = 0;
+  let count = 0;
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const i = row + x;
+      const lap = -4 * gray[i] + gray[i - 1] + gray[i + 1] + gray[i - w] + gray[i + w];
+      sum += lap;
+      sumSq += lap * lap;
+      count++;
+    }
+  }
+  if (!count) return 999;
+  const mean = sum / count;
+  return sumSq / count - mean * mean;
+}
+
+/**
+ * Measure average corner movement between two normalized quads (0..1).
+ */
+export function quadDistance(a, b) {
+  if (!a || !b) return 1;
+  let d = 0;
+  for (let i = 0; i < 4; i++) {
+    d += Math.hypot(a[i].x - b[i].x, a[i].y - b[i].y);
+  }
+  return d / 4;
+}
+
+/**
+ * Solve 8x8 linear system Ax = b with partial pivoting.
+ */
+function solve8x8(A, b) {
+  const n = 8;
+  const M = A.map((row, i) => [...row, b[i]]);
+  for (let col = 0; col < n; col++) {
+    let pivot = col;
+    for (let r = col + 1; r < n; r++) {
+      if (Math.abs(M[r][col]) > Math.abs(M[pivot][col])) pivot = r;
+    }
+    if (Math.abs(M[pivot][col]) < 1e-10) return null;
+    [M[col], M[pivot]] = [M[pivot], M[col]];
+    const div = M[col][col];
+    for (let c = col; c <= n; c++) M[col][c] /= div;
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const factor = M[r][col];
+      for (let c = col; c <= n; c++) M[r][c] -= factor * M[col][c];
+    }
+  }
+  return M.map((row) => row[n]);
+}
+
+function getPerspectiveTransform(srcPts, dstPts) {
+  const A = [];
+  const b = [];
+  for (let i = 0; i < 4; i++) {
+    const sx = srcPts[i].x, sy = srcPts[i].y;
+    const dx = dstPts[i].x, dy = dstPts[i].y;
+    A.push([dx, dy, 1, 0, 0, 0, -dx * sx, -dy * sx]);
+    b.push(sx);
+    A.push([0, 0, 0, dx, dy, 1, -dx * sy, -dy * sy]);
+    b.push(sy);
+  }
+  const h = solve8x8(A, b);
+  return h ? [...h, 1] : null;
+}
+
+/**
+ * Warp a quadrilateral region from image into a straightened rectangular canvas.
+ */
+export function warpPerspective(img, quad, maxDim = 1600) {
+  const sw = img.naturalWidth || img.width;
+  const sh = img.naturalHeight || img.height;
+  const srcPts = quad.map((p) => ({ x: p.x * sw, y: p.y * sh }));
+
+  const wTop = Math.hypot(srcPts[1].x - srcPts[0].x, srcPts[1].y - srcPts[0].y);
+  const wBot = Math.hypot(srcPts[2].x - srcPts[3].x, srcPts[2].y - srcPts[3].y);
+  const hLeft = Math.hypot(srcPts[3].x - srcPts[0].x, srcPts[3].y - srcPts[0].y);
+  const hRight = Math.hypot(srcPts[2].x - srcPts[1].x, srcPts[2].y - srcPts[1].y);
+
+  let dstW = Math.max(100, Math.round(Math.max(wTop, wBot)));
+  let dstH = Math.max(100, Math.round(Math.max(hLeft, hRight)));
+  const scale = Math.min(1, maxDim / Math.max(dstW, dstH));
+  dstW = Math.round(dstW * scale);
+  dstH = Math.round(dstH * scale);
+
+  // Fast path if full quad (no warp needed)
+  const isFull =
+    Math.abs(quad[0].x) < 0.005 && Math.abs(quad[0].y) < 0.005 &&
+    Math.abs(quad[1].x - 1) < 0.005 && Math.abs(quad[1].y) < 0.005 &&
+    Math.abs(quad[2].x - 1) < 0.005 && Math.abs(quad[2].y - 1) < 0.005 &&
+    Math.abs(quad[3].x) < 0.005 && Math.abs(quad[3].y - 1) < 0.005;
+
+  const outCanvas = document.createElement('canvas');
+  outCanvas.width = dstW;
+  outCanvas.height = dstH;
+  const outCtx = outCanvas.getContext('2d', { willReadFrequently: true });
+
+  if (isFull) {
+    outCtx.drawImage(img, 0, 0, dstW, dstH);
+    return outCanvas;
+  }
+
+  // Draw source onto a working canvas capped reasonably for speed
+  const srcScale = Math.min(1, 2000 / Math.max(sw, sh));
+  const cW = Math.round(sw * srcScale);
+  const cH = Math.round(sh * srcScale);
+  const srcCanvas = document.createElement('canvas');
+  srcCanvas.width = cW;
+  srcCanvas.height = cH;
+  const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
+  srcCtx.drawImage(img, 0, 0, cW, cH);
+  const srcData = srcCtx.getImageData(0, 0, cW, cH).data;
+
+  const scaledSrc = quad.map((p) => ({ x: p.x * (cW - 1), y: p.y * (cH - 1) }));
+  const dstPts = [
+    { x: 0, y: 0 },
+    { x: dstW - 1, y: 0 },
+    { x: dstW - 1, y: dstH - 1 },
+    { x: 0, y: dstH - 1 }
+  ];
+  const H = getPerspectiveTransform(scaledSrc, dstPts);
+  if (!H) {
+    outCtx.drawImage(img, 0, 0, dstW, dstH);
+    return outCanvas;
+  }
+
+  const outImg = outCtx.createImageData(dstW, dstH);
+  const dst = outImg.data;
+  const [h0, h1, h2, h3, h4, h5, h6, h7] = H;
+
+  for (let y = 0; y < dstH; y++) {
+    const rowOff = y * dstW * 4;
+    for (let x = 0; x < dstW; x++) {
+      const denom = h6 * x + h7 * y + 1;
+      const sx = (h0 * x + h1 * y + h2) / denom;
+      const sy = (h3 * x + h4 * y + h5) / denom;
+      const ix = sx | 0;
+      const iy = sy | 0;
+      const di = rowOff + x * 4;
+      if (ix >= 0 && iy >= 0 && ix < cW - 1 && iy < cH - 1) {
+        const fx = sx - ix;
+        const fy = sy - iy;
+        const i00 = (iy * cW + ix) * 4;
+        const i10 = i00 + 4;
+        const i01 = i00 + cW * 4;
+        const i11 = i01 + 4;
+        const w00 = (1 - fx) * (1 - fy);
+        const w10 = fx * (1 - fy);
+        const w01 = (1 - fx) * fy;
+        const w11 = fx * fy;
+        dst[di] = srcData[i00] * w00 + srcData[i10] * w10 + srcData[i01] * w01 + srcData[i11] * w11;
+        dst[di + 1] = srcData[i00 + 1] * w00 + srcData[i10 + 1] * w10 + srcData[i01 + 1] * w01 + srcData[i11 + 1] * w11;
+        dst[di + 2] = srcData[i00 + 2] * w00 + srcData[i10 + 2] * w10 + srcData[i01 + 2] * w01 + srcData[i11 + 2] * w11;
+        dst[di + 3] = 255;
+      } else {
+        dst[di] = 255;
+        dst[di + 1] = 255;
+        dst[di + 2] = 255;
+        dst[di + 3] = 255;
+      }
+    }
+  }
+  outCtx.putImageData(outImg, 0, 0);
+  return outCanvas;
+}
+
+/**
+ * Compute a smooth illumination map via downsampled box blur for fast shadow removal.
+ */
+function estimateBackground(canvas, grid = 32) {
+  const bw = Math.max(8, Math.min(grid, Math.round(canvas.width / 12)));
+  const bh = Math.max(8, Math.min(grid, Math.round(canvas.height / 12)));
+  const tmp = document.createElement('canvas');
+  tmp.width = bw;
+  tmp.height = bh;
+  const tctx = tmp.getContext('2d', { willReadFrequently: true });
+  tctx.drawImage(canvas, 0, 0, bw, bh);
+  const small = tctx.getImageData(0, 0, bw, bh);
+  const sd = small.data;
+
+  // Dilate slightly (local max) so dark ink doesn't pull down paper brightness
+  const lum = new Uint8Array(bw * bh);
+  for (let i = 0; i < bw * bh; i++) {
+    const j = i * 4;
+    lum[i] = Math.round(0.299 * sd[j] + 0.587 * sd[j + 1] + 0.114 * sd[j + 2]);
+  }
+  const dil = new Uint8Array(bw * bh);
+  for (let y = 0; y < bh; y++) {
+    for (let x = 0; x < bw; x++) {
+      let mx = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = Math.max(0, Math.min(bh - 1, y + dy));
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = Math.max(0, Math.min(bw - 1, x + dx));
+          const v = lum[ny * bw + nx];
+          if (v > mx) mx = v;
+        }
+      }
+      dil[y * bw + x] = Math.max(40, mx);
+    }
+  }
+  for (let i = 0; i < bw * bh; i++) {
+    const j = i * 4;
+    const v = dil[i];
+    sd[j] = v; sd[j + 1] = v; sd[j + 2] = v; sd[j + 3] = 255;
+  }
+  tctx.putImageData(small, 0, 0);
+
+  // Upscale smoothly back to full canvas size
+  const bg = document.createElement('canvas');
+  bg.width = canvas.width;
+  bg.height = canvas.height;
+  const bctx = bg.getContext('2d', { willReadFrequently: true });
+  bctx.imageSmoothingEnabled = true;
+  bctx.imageSmoothingQuality = 'high';
+  bctx.drawImage(tmp, 0, 0, canvas.width, canvas.height);
+  return bctx.getImageData(0, 0, canvas.width, canvas.height).data;
+}
+
+function clampByte(v) {
+  return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
+/**
+ * Apply scanner filter and contrast (-50..60) directly onto a canvas.
+ */
+export function applyFilter(canvas, filter = 'document', contrast = 0) {
+  const w = canvas.width;
+  const h = canvas.height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const imgData = ctx.getImageData(0, 0, w, h);
+  const d = imgData.data;
+
+  const needBg = filter === 'document' || filter === 'bw' || filter === 'whiteboard';
+  const bg = needBg ? estimateBackground(canvas, filter === 'whiteboard' ? 28 : 34) : null;
+
+  const cFactor = Math.pow((contrast + 100) / 100, 1.8);
+
+  for (let i = 0; i < d.length; i += 4) {
+    let r = d[i];
+    let g = d[i + 1];
+    let b = d[i + 2];
+
+    if (filter === 'document') {
+      const illum = Math.max(55, bg[i]);
+      const gain = Math.min(2.6, 248 / illum);
+      r = clampByte(r * gain);
+      g = clampByte(g * gain);
+      b = clampByte(b * gain);
+      // Slight gentle curve to brighten near-white paper cleanly while keeping ink
+      r = clampByte((r - 128) * 1.15 + 136);
+      g = clampByte((g - 128) * 1.15 + 136);
+      b = clampByte((b - 128) * 1.15 + 136);
+    } else if (filter === 'whiteboard') {
+      const illum = Math.max(50, bg[i]);
+      const gain = Math.min(3.0, 255 / illum);
+      r = clampByte(r * gain);
+      g = clampByte(g * gain);
+      b = clampByte(b * gain);
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (lum > 195) {
+        r = 255; g = 255; b = 255;
+      } else {
+        r = clampByte((r - 128) * 1.35 + 128);
+        g = clampByte((g - 128) * 1.35 + 128);
+        b = clampByte((b - 128) * 1.35 + 128);
+      }
+    } else if (filter === 'vivid') {
+      r = clampByte((r - 128) * 1.2 + 132);
+      g = clampByte((g - 128) * 1.2 + 132);
+      b = clampByte((b - 128) * 1.2 + 132);
+      const avg = (r + g + b) / 3;
+      r = clampByte(avg + (r - avg) * 1.28);
+      g = clampByte(avg + (g - avg) * 1.28);
+      b = clampByte(avg + (b - avg) * 1.28);
+    } else if (filter === 'grayscale') {
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      r = g = b = clampByte((lum - 128) * 1.12 + 134);
+    } else if (filter === 'bw') {
+      const illum = Math.max(55, bg[i]);
+      const lum = (0.299 * r + 0.587 * g + 0.114 * b) * (245 / illum);
+      const t = 178 - contrast * 0.65;
+      const v = lum > t ? 255 : Math.max(0, Math.round((lum / t) * 70));
+      r = g = b = v;
+    } else if (filter === 'photo') {
+      r = clampByte((r - 128) * 1.06 + 130);
+      g = clampByte((g - 128) * 1.06 + 130);
+      b = clampByte((b - 128) * 1.06 + 130);
+    }
+
+    if (contrast !== 0 && filter !== 'bw') {
+      r = clampByte((r - 128) * cFactor + 128);
+      g = clampByte((g - 128) * cFactor + 128);
+      b = clampByte((b - 128) * cFactor + 128);
+    }
+
+    d[i] = r;
+    d[i + 1] = g;
+    d[i + 2] = b;
+  }
+
+  ctx.putImageData(imgData, 0, 0);
+  return canvas;
+}
+
+export function rotateCanvas(canvas, degrees = 0) {
+  const norm = ((degrees % 360) + 360) % 360;
+  if (norm === 0) return canvas;
+  const out = document.createElement('canvas');
+  if (norm === 90 || norm === 270) {
+    out.width = canvas.height;
+    out.height = canvas.width;
+  } else {
+    out.width = canvas.width;
+    out.height = canvas.height;
+  }
+  const ctx = out.getContext('2d');
+  ctx.translate(out.width / 2, out.height / 2);
+  ctx.rotate((norm * Math.PI) / 180);
+  ctx.drawImage(canvas, -canvas.width / 2, -canvas.height / 2);
+  return out;
+}
+
+/**
+ * Render annotations onto a canvas (coordinates stored normalized 0..1).
+ */
+export function drawAnnotations(ctx, w, h, annotations = [], selectedId = null) {
+  ctx.save();
+  for (const ann of annotations) {
+    ctx.save();
+    if (ann.type === 'pen' || ann.type === 'highlight') {
+      const pts = ann.points || [];
+      if (pts.length > 1) {
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x * w, pts[0].y * h);
+        for (let i = 1; i < pts.length; i++) {
+          ctx.lineTo(pts[i].x * w, pts[i].y * h);
+        }
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = ann.color;
+        ctx.globalAlpha = ann.type === 'highlight' ? 0.38 : 1;
+        ctx.lineWidth = (ann.size || 0.006) * w;
+        ctx.stroke();
+      }
+    } else if (ann.type === 'blackout') {
+      ctx.fillStyle = '#111111';
+      const x = ann.x * w, y = ann.y * h, bw = ann.w * w, bh = ann.h * h;
+      ctx.fillRect(x, y, bw, bh);
+      if (ann.id === selectedId) drawSelectionBox(ctx, x, y, bw, bh);
+    } else if (ann.type === 'text') {
+      const fontSize = Math.max(14, Math.round((ann.fontSize || 0.032) * w));
+      ctx.font = `700 ${fontSize}px system-ui, -apple-system, sans-serif`;
+      const lines = wrapText(ctx, ann.text || '', Math.max(120, w * 0.65));
+      const lineH = fontSize * 1.28;
+      const boxW = Math.max(...lines.map((l) => ctx.measureText(l).width), 40) + 16;
+      const boxH = lines.length * lineH + 12;
+      const x = ann.x * w;
+      const y = ann.y * h;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+      ctx.strokeStyle = ann.color || '#C9302C';
+      ctx.lineWidth = 2;
+      roundRect(ctx, x, y, boxW, boxH, 8);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = ann.color || '#C9302C';
+      ctx.textBaseline = 'top';
+      lines.forEach((line, idx) => ctx.fillText(line, x + 8, y + 6 + idx * lineH));
+      if (ann.id === selectedId) drawSelectionBox(ctx, x, y, boxW, boxH);
+    } else if (ann.type === 'signature' && ann.imgEl) {
+      const x = ann.x * w, y = ann.y * h, sw = ann.w * w, sh = ann.h * h;
+      ctx.drawImage(ann.imgEl, x, y, sw, sh);
+      if (ann.id === selectedId) drawSelectionBox(ctx, x, y, sw, sh);
+    }
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function drawSelectionBox(ctx, x, y, w, h) {
+  ctx.save();
+  ctx.strokeStyle = '#FFD84D';
+  ctx.lineWidth = 3;
+  ctx.setLineDash([8, 5]);
+  ctx.strokeRect(x - 4, y - 4, w + 8, h + 8);
+  ctx.restore();
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function wrapText(ctx, text, maxWidth) {
+  const paragraphs = String(text).split('\n');
+  const lines = [];
+  for (const para of paragraphs) {
+    const words = para.split(' ');
+    let cur = '';
+    for (const word of words) {
+      const test = cur ? `${cur} ${word}` : word;
+      if (ctx.measureText(test).width > maxWidth && cur) {
+        lines.push(cur);
+        cur = word;
+      } else {
+        cur = test;
+      }
+    }
+    lines.push(cur);
+  }
+  return lines;
+}
+
+/**
+ * Full pipeline: take a page record, warp -> filter -> rotate -> draw annotations -> return canvas.
+ */
+export async function renderPageToCanvas(page, { maxDim = 1600, includeAnnotations = true } = {}) {
+  const img = await loadImageFromBlob(page.originalBlob);
+  let canvas = warpPerspective(img, page.quad || fullQuad(), maxDim);
+  canvas = applyFilter(canvas, page.filter || 'document', page.contrast || 0);
+  canvas = rotateCanvas(canvas, page.rotation || 0);
+
+  if (includeAnnotations && page.annotations && page.annotations.length > 0) {
+    const hydrated = await hydrateAnnotations(page.annotations);
+    const ctx = canvas.getContext('2d');
+    drawAnnotations(ctx, canvas.width, canvas.height, hydrated, null);
+  }
+  return canvas;
+}
+
+export async function hydrateAnnotations(annotations = []) {
+  return Promise.all(
+    annotations.map(async (ann) => {
+      if (ann.type === 'signature' && ann.dataUrl && !ann.imgEl) {
+        const imgEl = await new Promise((resolve) => {
+          const i = new Image();
+          i.onload = () => resolve(i);
+          i.onerror = () => resolve(null);
+          i.src = ann.dataUrl;
+        });
+        return { ...ann, imgEl };
+      }
+      return ann;
+    })
+  );
+}
+
+/**
+ * Combine two scanned pages (e.g. front & back of ID card) onto a single A4 portrait canvas.
+ */
+export async function combineTwoPagesToA4(pageA, pageB) {
+  const A4_W = 1240;
+  const A4_H = 1754;
+  const c = document.createElement('canvas');
+  c.width = A4_W;
+  c.height = A4_H;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, A4_W, A4_H);
+
+  const ca = await renderPageToCanvas(pageA, { maxDim: 1100 });
+  const cb = await renderPageToCanvas(pageB, { maxDim: 1100 });
+
+  const pad = 90;
+  const slotW = A4_W - pad * 2;
+  const slotH = (A4_H - pad * 3) / 2;
+
+  const drawCentered = (src, topY) => {
+    const scale = Math.min(slotW / src.width, slotH / src.height);
+    const dw = src.width * scale;
+    const dh = src.height * scale;
+    const dx = (A4_W - dw) / 2;
+    const dy = topY + (slotH - dh) / 2;
+    ctx.drawImage(src, dx, dy, dw, dh);
+  };
+
+  drawCentered(ca, pad);
+  drawCentered(cb, pad * 2 + slotH);
+  return canvasToBlob(c, 'image/jpeg', 0.92);
+}
