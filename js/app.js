@@ -231,6 +231,7 @@ async function renderHomeList() {
   }
 
   $('scans-count').textContent = state.scans.length ? `${state.scans.length}` : '';
+  $('btn-scans-clear-all').classList.toggle('hidden', state.scans.length === 0);
 
   if (filtered.length === 0) {
     const empty = document.createElement('div');
@@ -276,21 +277,19 @@ async function renderHomeList() {
     const actions = document.createElement('div');
     actions.className = 'scan-row-actions';
 
-    if (scan.exportedAt) {
-      const delBtn = document.createElement('button');
-      delBtn.className = 'pill-btn pill-sm pill-danger';
-      delBtn.type = 'button';
-      delBtn.textContent = state.t('delete');
-      delBtn.onclick = async (e) => {
-        e.stopPropagation();
-        if (confirm(`${state.t('moreScanDelete')}: "${scan.title}"?`)) {
-          await deleteScan(scan.id);
-          showToast(state.t('scanDeleted'));
-          await refreshHome();
-        }
-      };
-      actions.appendChild(delBtn);
-    }
+    const delBtn = document.createElement('button');
+    delBtn.className = 'pill-btn pill-sm pill-danger';
+    delBtn.type = 'button';
+    delBtn.textContent = state.t('delete');
+    delBtn.onclick = async (e) => {
+      e.stopPropagation();
+      if (confirm(`${state.t('moreScanDelete')}: "${scan.title}"?`)) {
+        await deleteScan(scan.id);
+        showToast(state.t('scanDeleted'));
+        await refreshHome();
+      }
+    };
+    actions.appendChild(delBtn);
 
     const moreBtn = document.createElement('button');
     moreBtn.className = 'pill-btn pill-sm';
@@ -1514,6 +1513,15 @@ function initEvents() {
   $('btn-choose-pictures').onclick = (e) => { e.stopPropagation(); $('file-input').click(); };
   $('home-dropzone').onclick = () => $('file-input').click();
   $('home-search').addEventListener('input', renderHomeList);
+  $('btn-scans-clear-all').onclick = async () => {
+    if (!confirm(state.t('confirmClearAll'))) return;
+    await clearAllData();
+    state.scans = [];
+    state.currentScan = null;
+    state.pages = [];
+    showToast(state.t('scanDeleted'));
+    await refreshHome();
+  };
 
   $('file-input').addEventListener('change', async (e) => {
     await handleFilesImport(e.target.files);

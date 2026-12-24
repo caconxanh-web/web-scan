@@ -73,7 +73,10 @@
         <section class="scans-section" aria-labelledby="scans-heading">
           <div class="scans-header">
             <h2 id="scans-heading" class="section-title" data-i18n="yourScans">Bản quét của bạn</h2>
-            <span id="scans-count" class="muted-text"></span>
+            <div style="display:flex;align-items:center;gap:8px">
+              <span id="scans-count" class="muted-text"></span>
+              <button id="btn-scans-clear-all" class="pill-btn pill-sm pill-danger hidden" type="button">Xóa hết</button>
+            </div>
           </div>
 
           <div class="search-wrap">
@@ -614,6 +617,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="./js/app.js?v=12"></script>
+  <script type="module" src="./js/app.js?v=13"></script>
 </body>
 </html>
