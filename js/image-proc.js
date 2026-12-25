@@ -197,6 +197,7 @@ export function findFiducialMarkersQuad(source) {
       const start = y * w + x;
       if (!mask[start] || visited[start]) continue;
       let count = 0;
+      let sumX = 0, sumY = 0;
       let minX = x, maxX = x, minY = y, maxY = y;
       stack.push(start);
       visited[start] = 1;
@@ -206,6 +207,8 @@ export function findFiducialMarkersQuad(source) {
         count++;
         const cx = cur % w;
         const cy = (cur / w) | 0;
+        sumX += cx;
+        sumY += cy;
         if (cx < minX) minX = cx;
         if (cx > maxX) maxX = cx;
         if (cy < minY) minY = cy;
@@ -227,8 +230,8 @@ export function findFiducialMarkersQuad(source) {
       if (solidity < 0.66) continue;
 
       markers.push({
-        cx: (minX + maxX) * 0.5 / w,
-        cy: (minY + maxY) * 0.5 / h,
+        cx: (sumX / count) / w,
+        cy: (sumY / count) / h,
         area: count,
         bw: bw / w,
         bh: bh / h
@@ -263,21 +266,33 @@ export function findFiducialMarkersQuad(source) {
   const areas = [tl.area, tr.area, br.area, bl.area].sort((a, b) => a - b);
   if (areas[3] / Math.max(1, areas[0]) > 2.6) return null;
 
-  // Expand slightly outward so all 4 black corner squares stay completely intact inside scan
-  const padX = Math.max(tl.bw, tr.bw, br.bw, bl.bw) * 1.35;
-  const padY = Math.max(tl.bh, tr.bh, br.bh, bl.bh) * 1.35;
-  const quad = [
-    { x: clamp01(tl.cx - padX), y: clamp01(tl.cy - padY) },
-    { x: clamp01(tr.cx + padX), y: clamp01(tr.cy - padY) },
-    { x: clamp01(br.cx + padX), y: clamp01(br.cy + padY) },
-    { x: clamp01(bl.cx - padX), y: clamp01(bl.cy + padY) }
+  // Expand strictly along the TRUE sheet plane (zero axis-aligned skew, zero clamp distortion!).
+  // Use the exact 4 sub-pixel centroids and move outward slightly via vector extrapolation
+  // so all 4 black corner squares sit tightly inside the perfectly straight rectangle.
+  const pts = [
+    { x: tl.cx, y: tl.cy },
+    { x: tr.cx, y: tr.cy },
+    { x: br.cx, y: br.cy },
+    { x: bl.cx, y: bl.cy }
   ];
+  const centerX = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) * 0.25;
+  const centerY = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) * 0.25;
+  const avgMarkerFrac = Math.max(
+    (tl.bw + tr.bw + br.bw + bl.bw) * 0.25,
+    (tl.bh + tr.bh + br.bh + bl.bh) * 0.25
+  );
+  // Symmetric expansion (~1.1x marker width) keeps all 4 squares intact like CamScanner
+  const expand = 1 + Math.min(0.085, Math.max(0.045, avgMarkerFrac * 2.1));
+  const quad = pts.map((p) => ({
+    x: centerX + (p.x - centerX) * expand,
+    y: centerY + (p.y - centerY) * expand
+  }));
 
   if (!isSaneQuad(quad)) return null;
   const qArea = quadArea(quad);
-  if (qArea < 0.3) return null;
+  if (qArea < 0.28) return null;
 
-  return { quad, confidence: 0.98, mode: 'omr' };
+  return { quad, confidence: 0.99, mode: 'omr' };
 }
 
 /**
@@ -899,9 +914,9 @@ export function applyFilter(canvas, filter = 'document', contrast = 0) {
 
   const cFactor = Math.pow((contrast + 100) / 100, 1.8);
   // Preserve fine printed details (thin empty OMR circles, grid borders, pencil notes)
-  // while keeping background paper crisp pure white.
-  const docWhitePt = Math.max(195, Math.min(250, 238 - contrast * 0.45));
-  const docBlackPt = Math.max(0, Math.min(60, 10 + contrast * 0.25));
+  // while keeping filled bubbles jet-black and background paper crisp pure white.
+  const docWhitePt = Math.max(195, Math.min(250, 236 - contrast * 0.45));
+  const docBlackPt = Math.max(0, Math.min(68, 16 + contrast * 0.25));
   const docSpan = Math.max(1, docWhitePt - docBlackPt);
 
   for (let i = 0; i < d.length; i += 4) {
@@ -920,10 +935,10 @@ export function applyFilter(canvas, filter = 'document', contrast = 0) {
       g = Math.max(0, Math.min(1, (g - docBlackPt) / docSpan));
       b = Math.max(0, Math.min(1, (b - docBlackPt) / docSpan));
 
-      // Stronger ink gamma deepens thin outlines, empty circles, and handwriting
-      r = Math.pow(r, 1.85) * 255;
-      g = Math.pow(g, 1.85) * 255;
-      b = Math.pow(b, 1.85) * 255;
+      // Stronger ink gamma deepens thin outlines, empty circles, and jet-black filled bubbles
+      r = Math.pow(r, 1.95) * 255;
+      g = Math.pow(g, 1.95) * 255;
+      b = Math.pow(b, 1.95) * 255;
 
       // Mild saturation boost so blue/red pen ink pops while white stays pure white
       const avg = (r + g + b) / 3;
