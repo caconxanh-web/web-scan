@@ -79,51 +79,169 @@ function toGray(imageData) {
 }
 
 /**
- * Detect a bright rectangular sheet of paper against a darker background (desk/table).
- * Returns normalized corners [{x,y} x4] in TL, TR, BR, BL order plus confidence (0..1).
+ * Compute Otsu's optimal global threshold for a Float32Array signal (0..255).
+ */
+function otsuThreshold(values) {
+  const hist = new Uint32Array(256);
+  const n = values.length;
+  for (let i = 0; i < n; i++) {
+    const v = Math.max(0, Math.min(255, Math.round(values[i])));
+    hist[v]++;
+  }
+  let sumAll = 0;
+  for (let i = 0; i < 256; i++) sumAll += i * hist[i];
+  let sumBg = 0;
+  let wBg = 0;
+  let maxVar = -1;
+  let bestT = 128;
+  for (let t = 0; t < 256; t++) {
+    wBg += hist[t];
+    if (wBg === 0) continue;
+    const wFg = n - wBg;
+    if (wFg === 0) break;
+    sumBg += t * hist[t];
+    const mBg = sumBg / wBg;
+    const mFg = (sumAll - sumBg) / wFg;
+    const variance = wBg * wFg * (mBg - mFg) * (mBg - mFg);
+    if (variance > maxVar) {
+      maxVar = variance;
+      bestT = t;
+    }
+  }
+  return bestT;
+}
+
+/**
+ * Validate that a normalized quad is convex and has sane interior angles (45..135 deg).
+ */
+function isSaneQuad(quad) {
+  if (!quad || quad.length !== 4) return false;
+  let sign = 0;
+  for (let i = 0; i < 4; i++) {
+    const prev = quad[(i + 3) % 4];
+    const cur = quad[i];
+    const next = quad[(i + 1) % 4];
+    const ax = prev.x - cur.x, ay = prev.y - cur.y;
+    const bx = next.x - cur.x, by = next.y - cur.y;
+    const la = Math.hypot(ax, ay), lb = Math.hypot(bx, by);
+    if (la < 0.08 || lb < 0.08) return false;
+    const cross = ax * by - ay * bx;
+    const curSign = cross >= 0 ? 1 : -1;
+    if (sign === 0) sign = curSign;
+    else if (curSign !== sign) return false;
+    const cos = Math.max(-1, Math.min(1, (ax * bx + ay * by) / (la * lb)));
+    const deg = (Math.acos(cos) * 180) / Math.PI;
+    if (deg < 45 || deg > 135) return false;
+  }
+  return true;
+}
+
+/**
+ * Measure average image gradient strength along the 4 edges of a candidate quad.
+ * Higher score means the quad lines truly snap onto sharp paper-to-desk boundaries.
+ */
+function scoreQuadEdges(gradMag, w, h, quad) {
+  let sum = 0;
+  let count = 0;
+  const steps = 20;
+  for (let e = 0; e < 4; e++) {
+    const a = quad[e];
+    const b = quad[(e + 1) % 4];
+    for (let s = 2; s < steps - 1; s++) {
+      const t = s / steps;
+      const x = Math.round((a.x + (b.x - a.x) * t) * (w - 1));
+      const y = Math.round((a.y + (b.y - a.y) * t) * (h - 1));
+      if (x >= 1 && x < w - 1 && y >= 1 && y < h - 1) {
+        sum += gradMag[y * w + x];
+        count++;
+      }
+    }
+  }
+  return count ? sum / count : 0;
+}
+
+/**
+ * Smart multi-cue document quad detector:
+ * Evaluates BOTH paper-whiteness (luminance - saturation, separates white paper
+ * from bright beige/wooden desks) AND pure luminance (dark neutral desks) using
+ * Otsu thresholding, morphological opening, robust 2-pass line fitting, angle
+ * validation, and gradient edge scoring.
  */
 export function findDocumentQuad(source) {
-  const sample = sampleToCanvas(source, 220);
+  const sample = sampleToCanvas(source, 240);
   if (!sample) return { quad: fullQuad(), confidence: 0 };
   const { ctx, w, h } = sample;
   const imgData = ctx.getImageData(0, 0, w, h);
-  const gray = toGray(imgData);
+  const d = imgData.data;
+  const n = w * h;
 
-  // Estimate border brightness (desk) vs center brightness (paper)
+  const gray = new Float32Array(n);
+  const whiteness = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const j = i * 4;
+    const r = d[j], g = d[j + 1], b = d[j + 2];
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    const sat = Math.max(r, g, b) - Math.min(r, g, b);
+    gray[i] = lum;
+    whiteness[i] = Math.max(0, Math.min(255, lum - sat * 0.6));
+  }
+
+  // Compute simple Sobel-like gradient magnitude for edge scoring
+  const gradMag = new Float32Array(n);
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const i = row + x;
+      const gx = gray[i + 1] - gray[i - 1];
+      const gy = gray[i + w] - gray[i - w];
+      gradMag[i] = Math.min(255, Math.hypot(gx, gy));
+    }
+  }
+
+  const candWhite = detectQuadFromSignal(whiteness, gradMag, w, h);
+  const candGray = detectQuadFromSignal(gray, gradMag, w, h);
+
+  let best = { quad: fullQuad(), confidence: 0.42, score: 0 };
+  if (candWhite && candWhite.score > best.score) best = candWhite;
+  if (candGray && candGray.score > best.score) best = candGray;
+
+  return { quad: best.quad, confidence: best.confidence };
+}
+
+function detectQuadFromSignal(signal, gradMag, w, h) {
+  const n = w * h;
+  const otsuT = otsuThreshold(signal);
+
+  // Also estimate border median so very tight/full-frame crops stay reliable
   const borderSamples = [];
   for (let x = 0; x < w; x += 2) {
-    borderSamples.push(gray[x], gray[(h - 1) * w + x]);
+    borderSamples.push(signal[x], signal[(h - 1) * w + x]);
   }
   for (let y = 0; y < h; y += 2) {
-    borderSamples.push(gray[y * w], gray[y * w + (w - 1)]);
+    borderSamples.push(signal[y * w], signal[y * w + (w - 1)]);
   }
   borderSamples.sort((a, b) => a - b);
   const borderMed = borderSamples[Math.floor(borderSamples.length * 0.5)] || 100;
 
-  // Otsu-like adaptive threshold biased between border and upper percentile
-  const sorted = Array.from(gray).sort((a, b) => a - b);
+  const sorted = Array.from(signal).sort((a, b) => a - b);
   const p85 = sorted[Math.floor(sorted.length * 0.85)] || 200;
   const contrast = p85 - borderMed;
+  if (contrast < 18) return null;
 
-  if (contrast < 22) {
-    // Low contrast — likely already cropped tightly or bright desk
-    return { quad: fullQuad(), confidence: 0.45 };
-  }
+  const hybridT = borderMed + contrast * 0.46;
+  const thresh = Math.max(otsuT * 0.92, hybridT * 0.55 + otsuT * 0.45);
 
-  const thresh = borderMed + contrast * 0.48;
-  const mask = new Uint8Array(w * h);
+  const mask = new Uint8Array(n);
   let brightCount = 0;
-  for (let i = 0; i < w * h; i++) {
-    if (gray[i] >= thresh) {
+  for (let i = 0; i < n; i++) {
+    if (signal[i] >= thresh) {
       mask[i] = 1;
       brightCount++;
     }
   }
 
-  const fillRatio = brightCount / (w * h);
-  if (fillRatio < 0.08 || fillRatio > 0.94) {
-    return { quad: fullQuad(), confidence: 0.4 };
-  }
+  const fillRatio = brightCount / n;
+  if (fillRatio < 0.08 || fillRatio > 0.95) return null;
 
   // Morphological opening (3x3 erode -> dilate) to break edge noise and desk speckles
   const eroded = new Uint8Array(w * h);
@@ -176,7 +294,7 @@ export function findDocumentQuad(source) {
   }
 
   if (bestPixels.length < w * h * 0.07) {
-    return { quad: fullQuad(), confidence: 0.35 };
+    return null;
   }
 
   // Build binary mask of ONLY the winning paper component
@@ -240,7 +358,6 @@ export function findDocumentQuad(source) {
   let quad;
   if (topLine && botLine && leftLine && rightLine) {
     const intersectHV = (hL, vL) => {
-      // y = a*x + b, x = c*y + d => y = (a*d + b) / (1 - a*c)
       const denom = 1 - hL.a * vL.c;
       if (Math.abs(denom) < 1e-4) return null;
       const y = (hL.a * vL.d + hL.b) / denom;
@@ -282,18 +399,19 @@ export function findDocumentQuad(source) {
     y: p.y > 0.015 && p.y < 0.985 ? clamp01(p.y + (cy - p.y) * 0.014) : p.y
   }));
 
-  // Sanity check quad area vs component area
-  const qArea = quadArea(quad);
-  const compRatio = bestPixels.length / (w * h);
-  const rectangularity = qArea > 0 ? compRatio / qArea : 0;
-  let confidence = 0.5;
-  if (qArea > 0.12 && qArea < 0.96 && rectangularity > 0.65 && rectangularity < 1.18) {
-    confidence = Math.min(0.96, 0.58 + (contrast / 120) * 0.25 + (rectangularity - 0.65) * 0.4);
-  } else {
-    confidence = 0.45;
-  }
+  if (!isSaneQuad(quad)) return null;
 
-  return { quad, confidence };
+  const qArea = quadArea(quad);
+  const compRatio = bestPixels.length / n;
+  const rectangularity = qArea > 0 ? compRatio / qArea : 0;
+  if (qArea < 0.1 || qArea > 0.98 || rectangularity < 0.58 || rectangularity > 1.25) return null;
+
+  const edgeSupport = scoreQuadEdges(gradMag, w, h, quad);
+  const rectScore = Math.max(0, 1 - Math.abs(1 - rectangularity) * 1.4);
+  const score = rectScore * 0.55 + Math.min(1, edgeSupport / 48) * 0.35 + Math.min(1, contrast / 100) * 0.1;
+  const confidence = Math.max(0.45, Math.min(0.97, 0.45 + score * 0.55));
+
+  return { quad, confidence, score };
 }
 
 /**
