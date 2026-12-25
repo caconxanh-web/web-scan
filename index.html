@@ -617,6 +617,60 @@
     </div>
   </dialog>
 
-  <script type="module" src="./js/app.js?v=13"></script>
+  <!-- Custom Confirm Dialog -->
+  <dialog id="dlg-confirm" class="modal modal-compact">
+    <div class="modal-card confirm-card">
+      <div id="confirm-icon" class="confirm-icon danger" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 6h18"/>
+          <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
+          <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+          <line x1="10" y1="11" x2="10" y2="17"/>
+          <line x1="14" y1="11" x2="14" y2="17"/>
+        </svg>
+      </div>
+      <h3 id="confirm-title" class="confirm-title">Xác nhận xóa</h3>
+      <p id="confirm-message" class="confirm-message"></p>
+      <div class="confirm-actions">
+        <button id="btn-confirm-cancel" class="btn btn-secondary" type="button">Hủy</button>
+        <button id="btn-confirm-ok" class="btn btn-danger" type="button">Xóa</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Custom Prompt Dialog -->
+  <dialog id="dlg-prompt" class="modal modal-compact">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="prompt-title">Đổi tên bản quét</h3>
+        <button id="btn-prompt-close" class="modal-close" type="button" aria-label="Close">×</button>
+      </div>
+      <input id="prompt-input" class="text-input" type="text" maxlength="100">
+      <div class="modal-foot">
+        <button id="btn-prompt-cancel" class="btn btn-secondary" type="button">Hủy</button>
+        <button id="btn-prompt-ok" class="btn btn-primary" type="button">Lưu</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Scan row action sheet -->
+  <dialog id="dlg-scan-more" class="modal modal-compact">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="scan-more-title">Bản quét</h3>
+        <button class="modal-close" data-close-dlg="dlg-scan-more" type="button" aria-label="Close">×</button>
+      </div>
+      <div class="action-sheet">
+        <button id="act-scan-rename" class="sheet-item" type="button">✏️ Đổi tên bản quét</button>
+        <button id="act-scan-export" class="sheet-item" type="button">📤 Xuất PDF / Hình ảnh / ZIP</button>
+        <button id="act-scan-delete" class="sheet-item sheet-item-danger" type="button">🗑️ Xóa bản quét</button>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-secondary" data-close-dlg="dlg-scan-more" type="button">Đóng</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="./js/app.js?v=14"></script>
 </body>
 </html>

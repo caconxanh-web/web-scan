@@ -179,6 +179,110 @@ function closeDialog(id) {
   if (dlg && dlg.open) dlg.close();
 }
 
+function showConfirm({ title = 'Xác nhận', message = '', confirmLabel = 'Xóa', cancelLabel = 'Hủy', danger = true } = {}) {
+  return new Promise((resolve) => {
+    const dlg = $('dlg-confirm');
+    $('confirm-title').textContent = title;
+    $('confirm-message').textContent = message;
+    $('btn-confirm-cancel').textContent = cancelLabel;
+    const okBtn = $('btn-confirm-ok');
+    okBtn.textContent = confirmLabel;
+    okBtn.className = danger ? 'btn btn-danger' : 'btn btn-primary';
+    $('confirm-icon').classList.toggle('danger', danger);
+
+    let done = false;
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      dlg.removeEventListener('close', onClose);
+      closeDialog('dlg-confirm');
+      resolve(val);
+    };
+    const onClose = () => finish(false);
+    $('btn-confirm-ok').onclick = () => finish(true);
+    $('btn-confirm-cancel').onclick = () => finish(false);
+    dlg.addEventListener('close', onClose);
+    openDialog('dlg-confirm');
+  });
+}
+
+function showPrompt({ title = 'Nhập tên', value = '', confirmLabel = 'Lưu', cancelLabel = 'Hủy' } = {}) {
+  return new Promise((resolve) => {
+    const dlg = $('dlg-prompt');
+    const input = $('prompt-input');
+    $('prompt-title').textContent = title;
+    $('btn-prompt-ok').textContent = confirmLabel;
+    $('btn-prompt-cancel').textContent = cancelLabel;
+    input.value = value;
+
+    let done = false;
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      dlg.removeEventListener('close', onClose);
+      input.onkeydown = null;
+      closeDialog('dlg-prompt');
+      resolve(val);
+    };
+    const onClose = () => finish(null);
+    $('btn-prompt-ok').onclick = () => finish(input.value.trim() || null);
+    $('btn-prompt-cancel').onclick = () => finish(null);
+    $('btn-prompt-close').onclick = () => finish(null);
+    input.onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        finish(input.value.trim() || null);
+      }
+    };
+    dlg.addEventListener('close', onClose);
+    openDialog('dlg-prompt');
+    setTimeout(() => { input.focus(); input.select(); }, 30);
+  });
+}
+
+async function confirmDeleteScan(scan) {
+  return showConfirm({
+    title: 'Xóa bản quét này?',
+    message: `"${scan.title}" sẽ bị xóa khỏi thiết bị và không thể hoàn tác.`,
+    confirmLabel: state.t('delete'),
+    cancelLabel: state.t('cancel'),
+    danger: true
+  });
+}
+
+function openScanMoreSheet(scan) {
+  $('scan-more-title').textContent = scan.title;
+  $('act-scan-rename').onclick = async () => {
+    closeDialog('dlg-scan-more');
+    const nextName = await showPrompt({
+      title: state.t('renamePrompt'),
+      value: scan.title,
+      confirmLabel: state.t('save'),
+      cancelLabel: state.t('cancel')
+    });
+    if (nextName) {
+      scan.title = nextName;
+      scan.updatedAt = Date.now();
+      await putScan(scan);
+      await refreshHome();
+    }
+  };
+  $('act-scan-export').onclick = async () => {
+    closeDialog('dlg-scan-more');
+    await openScan(scan.id);
+    openExportDialog(state.pages);
+  };
+  $('act-scan-delete').onclick = async () => {
+    closeDialog('dlg-scan-more');
+    if (await confirmDeleteScan(scan)) {
+      await deleteScan(scan.id);
+      showToast(state.t('scanDeleted'));
+      await refreshHome();
+    }
+  };
+  openDialog('dlg-scan-more');
+}
+
 // Thumbnail URL cache
 async function getPageThumbUrl(page) {
   if (state.thumbUrls.has(page.id)) return state.thumbUrls.get(page.id);
@@ -283,7 +387,7 @@ async function renderHomeList() {
     delBtn.textContent = state.t('delete');
     delBtn.onclick = async (e) => {
       e.stopPropagation();
-      if (confirm(`${state.t('moreScanDelete')}: "${scan.title}"?`)) {
+      if (await confirmDeleteScan(scan)) {
         await deleteScan(scan.id);
         showToast(state.t('scanDeleted'));
         await refreshHome();
@@ -295,30 +399,9 @@ async function renderHomeList() {
     moreBtn.className = 'pill-btn pill-sm';
     moreBtn.type = 'button';
     moreBtn.textContent = state.t('more');
-    moreBtn.onclick = async (e) => {
+    moreBtn.onclick = (e) => {
       e.stopPropagation();
-      const action = prompt(
-        `${scan.title}\n1 = ${state.t('moreScanRename')}\n2 = ${state.t('moreScanExport')}\n3 = ${state.t('moreScanDelete')}`,
-        '1'
-      );
-      if (action === '1') {
-        const nextName = prompt(state.t('renamePrompt'), scan.title);
-        if (nextName && nextName.trim()) {
-          scan.title = nextName.trim();
-          scan.updatedAt = Date.now();
-          await putScan(scan);
-          await refreshHome();
-        }
-      } else if (action === '2') {
-        await openScan(scan.id);
-        openExportDialog(state.pages);
-      } else if (action === '3') {
-        if (confirm(`${state.t('moreScanDelete')}: "${scan.title}"?`)) {
-          await deleteScan(scan.id);
-          showToast(state.t('scanDeleted'));
-          await refreshHome();
-        }
-      }
+      openScanMoreSheet(scan);
     };
     actions.appendChild(moreBtn);
 
@@ -1514,7 +1597,14 @@ function initEvents() {
   $('home-dropzone').onclick = () => $('file-input').click();
   $('home-search').addEventListener('input', renderHomeList);
   $('btn-scans-clear-all').onclick = async () => {
-    if (!confirm(state.t('confirmClearAll'))) return;
+    const ok = await showConfirm({
+      title: 'Xóa toàn bộ bản quét?',
+      message: state.t('confirmClearAll'),
+      confirmLabel: 'Xóa hết',
+      cancelLabel: state.t('cancel'),
+      danger: true
+    });
+    if (!ok) return;
     await clearAllData();
     state.scans = [];
     state.currentScan = null;
@@ -1579,7 +1669,14 @@ function initEvents() {
     saveSettings(state.settings);
   });
   $('btn-clear-all-data').onclick = async () => {
-    if (!confirm(state.t('confirmClearAll'))) return;
+    const ok = await showConfirm({
+      title: 'Xóa toàn bộ dữ liệu?',
+      message: state.t('confirmClearAll'),
+      confirmLabel: 'Xóa hết',
+      cancelLabel: state.t('cancel'),
+      danger: true
+    });
+    if (!ok) return;
     await clearAllData();
     state.scans = [];
     state.currentScan = null;
@@ -2087,7 +2184,7 @@ function initEvents() {
   };
   $('btn-ready-delete').onclick = async () => {
     if (!state.currentScan) return closeDialog('dlg-export-ready');
-    if (!confirm(`${state.t('moreScanDelete')}: "${state.currentScan.title}"?`)) return;
+    if (!(await confirmDeleteScan(state.currentScan))) return;
     const id = state.currentScan.id;
     closeDialog('dlg-export-ready');
     await deleteScan(id);
