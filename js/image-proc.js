@@ -161,13 +161,137 @@ function scoreQuadEdges(gradMag, w, h, quad) {
 }
 
 /**
+ * Detect 4 solid black square corner fiducial markers (standard Vietnamese OMR
+ * answer sheet "PHIẾU TRẢ LỜI TRẮC NGHIỆM"). Preserves a small outward padding
+ * so all 4 black corner squares remain fully visible in the straightened scan
+ * (required by grading software such as TNMaker, ZipGrade, Azota).
+ */
+export function findFiducialMarkersQuad(source) {
+  const sample = sampleToCanvas(source, 360);
+  if (!sample) return null;
+  const { ctx, w, h } = sample;
+  const gray = toGray(ctx.getImageData(0, 0, w, h));
+  const n = w * h;
+
+  // Estimate dark ink threshold adaptively
+  const sorted = Array.from(gray).sort((a, b) => a - b);
+  const p05 = sorted[Math.floor(n * 0.05)] || 30;
+  const p50 = sorted[Math.floor(n * 0.5)] || 180;
+  if (p50 - p05 < 55) return null;
+  const darkT = Math.min(115, p05 + (p50 - p05) * 0.32);
+
+  const mask = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    if (gray[i] <= darkT) mask[i] = 1;
+  }
+
+  // BFS connected components for solid square black markers
+  const visited = new Uint8Array(n);
+  const stack = [];
+  const minArea = Math.max(18, Math.round(n * 0.00035));
+  const maxArea = Math.round(n * 0.02);
+  const markers = [];
+
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const start = y * w + x;
+      if (!mask[start] || visited[start]) continue;
+      let count = 0;
+      let minX = x, maxX = x, minY = y, maxY = y;
+      stack.push(start);
+      visited[start] = 1;
+
+      while (stack.length) {
+        const cur = stack.pop();
+        count++;
+        const cx = cur % w;
+        const cy = (cur / w) | 0;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+
+        const nbs = [cur - 1, cur + 1, cur - w, cur + w];
+        if (cx > 0 && mask[nbs[0]] && !visited[nbs[0]]) { visited[nbs[0]] = 1; stack.push(nbs[0]); }
+        if (cx < w - 1 && mask[nbs[1]] && !visited[nbs[1]]) { visited[nbs[1]] = 1; stack.push(nbs[1]); }
+        if (cy > 0 && mask[nbs[2]] && !visited[nbs[2]]) { visited[nbs[2]] = 1; stack.push(nbs[2]); }
+        if (cy < h - 1 && mask[nbs[3]] && !visited[nbs[3]]) { visited[nbs[3]] = 1; stack.push(nbs[3]); }
+      }
+
+      if (count < minArea || count > maxArea) continue;
+      const bw = maxX - minX + 1;
+      const bh = maxY - minY + 1;
+      const aspect = bw / Math.max(1, bh);
+      if (aspect < 0.58 || aspect > 1.72) continue;
+      const solidity = count / (bw * bh);
+      if (solidity < 0.66) continue;
+
+      markers.push({
+        cx: (minX + maxX) * 0.5 / w,
+        cy: (minY + maxY) * 0.5 / h,
+        area: count,
+        bw: bw / w,
+        bh: bh / h
+      });
+    }
+  }
+
+  if (markers.length < 4) return null;
+
+  // Pick the outermost large solid square in each of the 4 quadrants
+  const pickCorner = (fnX, fnY) => {
+    const cands = markers.filter((m) => fnX(m.cx) && fnY(m.cy));
+    if (!cands.length) return null;
+    // Favor both outer corner distance and marker size (corner squares are biggest!)
+    cands.sort((a, b) => {
+      const distA = Math.hypot(a.cx - 0.5, a.cy - 0.5);
+      const distB = Math.hypot(b.cx - 0.5, b.cy - 0.5);
+      const scoreA = distA * 1.4 + Math.sqrt(a.area) * 0.02;
+      const scoreB = distB * 1.4 + Math.sqrt(b.area) * 0.02;
+      return scoreB - scoreA;
+    });
+    return cands[0];
+  };
+
+  const tl = pickCorner((x) => x < 0.45, (y) => y < 0.45);
+  const tr = pickCorner((x) => x > 0.55, (y) => y < 0.45);
+  const br = pickCorner((x) => x > 0.55, (y) => y > 0.55);
+  const bl = pickCorner((x) => x < 0.45, (y) => y > 0.55);
+  if (!tl || !tr || !br || !bl) return null;
+
+  // Ensure the 4 chosen corner markers have similar sizes (true printed fiducial set)
+  const areas = [tl.area, tr.area, br.area, bl.area].sort((a, b) => a - b);
+  if (areas[3] / Math.max(1, areas[0]) > 2.6) return null;
+
+  // Expand slightly outward so all 4 black corner squares stay completely intact inside scan
+  const padX = Math.max(tl.bw, tr.bw, br.bw, bl.bw) * 1.35;
+  const padY = Math.max(tl.bh, tr.bh, br.bh, bl.bh) * 1.35;
+  const quad = [
+    { x: clamp01(tl.cx - padX), y: clamp01(tl.cy - padY) },
+    { x: clamp01(tr.cx + padX), y: clamp01(tr.cy - padY) },
+    { x: clamp01(br.cx + padX), y: clamp01(br.cy + padY) },
+    { x: clamp01(bl.cx - padX), y: clamp01(bl.cy + padY) }
+  ];
+
+  if (!isSaneQuad(quad)) return null;
+  const qArea = quadArea(quad);
+  if (qArea < 0.3) return null;
+
+  return { quad, confidence: 0.98, mode: 'omr' };
+}
+
+/**
  * Smart multi-cue document quad detector:
- * Evaluates BOTH paper-whiteness (luminance - saturation, separates white paper
- * from bright beige/wooden desks) AND pure luminance (dark neutral desks) using
- * Otsu thresholding, morphological opening, robust 2-pass line fitting, angle
- * validation, and gradient edge scoring.
+ * 1. First checks for 4 black corner fiducial squares (Vietnamese OMR answer sheets).
+ * 2. Otherwise evaluates BOTH paper-whiteness (luminance - saturation) AND pure
+ *    luminance using Otsu thresholding, morphological opening, robust 2-pass line
+ *    fitting, angle validation, and gradient edge scoring.
  */
 export function findDocumentQuad(source) {
+  // Priority 1: Exact 4-square OMR fiducial marker lock
+  const omr = findFiducialMarkersQuad(source);
+  if (omr) return omr;
+
   const sample = sampleToCanvas(source, 240);
   if (!sample) return { quad: fullQuad(), confidence: 0 };
   const { ctx, w, h } = sample;
