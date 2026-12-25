@@ -898,9 +898,10 @@ export function applyFilter(canvas, filter = 'document', contrast = 0) {
   const bg = needBg ? estimateBackground(canvas, filter === 'whiteboard' ? 96 : 136) : null;
 
   const cFactor = Math.pow((contrast + 100) / 100, 1.8);
-  // White-point & black-point for true scanner look (affected gently by contrast slider)
-  const docWhitePt = Math.max(170, Math.min(238, 212 - contrast * 0.45));
-  const docBlackPt = Math.max(0, Math.min(70, 18 + contrast * 0.25));
+  // Preserve fine printed details (thin empty OMR circles, grid borders, pencil notes)
+  // while keeping background paper crisp pure white.
+  const docWhitePt = Math.max(195, Math.min(250, 238 - contrast * 0.45));
+  const docBlackPt = Math.max(0, Math.min(60, 10 + contrast * 0.25));
   const docSpan = Math.max(1, docWhitePt - docBlackPt);
 
   for (let i = 0; i < d.length; i += 4) {
@@ -919,14 +920,14 @@ export function applyFilter(canvas, filter = 'document', contrast = 0) {
       g = Math.max(0, Math.min(1, (g - docBlackPt) / docSpan));
       b = Math.max(0, Math.min(1, (b - docBlackPt) / docSpan));
 
-      // Gamma curve to deepen ink strokes & keep faint lines clean
-      r = Math.pow(r, 1.32) * 255;
-      g = Math.pow(g, 1.32) * 255;
-      b = Math.pow(b, 1.32) * 255;
+      // Stronger ink gamma deepens thin outlines, empty circles, and handwriting
+      r = Math.pow(r, 1.85) * 255;
+      g = Math.pow(g, 1.85) * 255;
+      b = Math.pow(b, 1.85) * 255;
 
       // Mild saturation boost so blue/red pen ink pops while white stays pure white
       const avg = (r + g + b) / 3;
-      if (avg < 245) {
+      if (avg < 248) {
         r = clampByte(avg + (r - avg) * 1.22);
         g = clampByte(avg + (g - avg) * 1.22);
         b = clampByte(avg + (b - avg) * 1.22);
@@ -960,22 +961,22 @@ export function applyFilter(canvas, filter = 'document', contrast = 0) {
       const nb = Math.min(255, (b * 255) / Math.max(45, bg[i + 2]));
       const lum = 0.299 * nr + 0.587 * ng + 0.114 * nb;
       const stretched = Math.max(0, Math.min(1, (lum - docBlackPt) / docSpan));
-      r = g = b = clampByte(Math.pow(stretched, 1.35) * 255);
+      r = g = b = clampByte(Math.pow(stretched, 1.85) * 255);
     } else if (filter === 'bw') {
-      // Crisp anti-aliased black & white scan without swelling bold Vietnamese text
+      // Crisp anti-aliased B&W preserving thin empty circles & table lines
       const nr = Math.min(255, (r * 255) / Math.max(45, bg[i]));
       const ng = Math.min(255, (g * 255) / Math.max(45, bg[i + 1]));
       const nb = Math.min(255, (b * 255) / Math.max(45, bg[i + 2]));
       const lum = 0.299 * nr + 0.587 * ng + 0.114 * nb;
-      const hi = Math.max(145, Math.min(220, 186 - contrast * 0.5));
-      const lo = Math.max(55, hi - 52);
+      const hi = Math.max(175, Math.min(246, 228 - contrast * 0.45));
+      const lo = Math.max(85, hi - 56);
       if (lum >= hi) {
         r = g = b = 255;
       } else if (lum <= lo) {
-        r = g = b = 12;
+        r = g = b = 10;
       } else {
         const t = (lum - lo) / (hi - lo);
-        r = g = b = clampByte(Math.pow(t, 1.12) * 255);
+        r = g = b = clampByte(Math.pow(t, 1.28) * 255);
       }
     } else if (filter === 'photo') {
       r = clampByte((r - 128) * 1.06 + 130);
@@ -994,9 +995,9 @@ export function applyFilter(canvas, filter = 'document', contrast = 0) {
     d[i + 2] = b;
   }
 
-  // Subtle unsharp mask for razor-sharp scanned text
+  // Subtle unsharp mask for razor-sharp scanned text & fine OMR circles
   if ((filter === 'document' || filter === 'whiteboard' || filter === 'grayscale') && w > 240 && h > 240) {
-    sharpenImageData(d, w, h, filter === 'document' ? 0.45 : 0.35);
+    sharpenImageData(d, w, h, filter === 'document' ? 0.62 : 0.42);
   }
 
   ctx.putImageData(imgData, 0, 0);

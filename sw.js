@@ -1,4 +1,4 @@
-const CACHE_NAME = 'doc-scanner-v17';
+const CACHE_NAME = 'doc-scanner-v18';
 const ASSETS = [
   './',
   './index.html',

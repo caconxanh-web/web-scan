@@ -24,7 +24,7 @@ import {
   hydrateAnnotations,
   drawAnnotations,
   combineTwoPagesToA4
-} from './image-proc.js?v=16';
+} from './image-proc.js?v=17';
 import { buildPdf } from './pdf-writer.js';
 import { buildZip } from './zip-writer.js';
 import { recognizeTextFromCanvas } from './ocr.js';
@@ -626,7 +626,7 @@ async function renderImportPreviewCanvas() {
   if (!pi) return;
   const idx = pi.selectedIdx;
   const item = pi.items[idx];
-  const { warpPerspective, applyFilter, frameCanvasToPaper } = await import('./image-proc.js?v=16');
+  const { warpPerspective, applyFilter, frameCanvasToPaper } = await import('./image-proc.js?v=17');
 
   let cached = pi.cache.get(idx);
   if (!cached) {
@@ -1197,7 +1197,7 @@ async function openFilterEditor(page, batchMode = false) {
 
   const img = await loadImageFromBlob(page.originalBlob);
   // Pre-warp once into a preview base canvas for super responsive slider updates
-  const { warpPerspective, rotateCanvas } = await import('./image-proc.js?v=16');
+  const { warpPerspective, rotateCanvas } = await import('./image-proc.js?v=17');
   let base = warpPerspective(img, page.quad || fullQuad(), 900);
   base = rotateCanvas(base, page.rotation || 0);
   state.filterBaseCanvas = base;
@@ -1210,7 +1210,7 @@ async function openFilterEditor(page, batchMode = false) {
 async function renderFilterStrip() {
   const strip = $('filter-strip');
   strip.innerHTML = '';
-  const { applyFilter } = await import('./image-proc.js?v=16');
+  const { applyFilter } = await import('./image-proc.js?v=17');
   for (const f of FILTER_LIST) {
     const chip = document.createElement('button');
     chip.type = 'button';
@@ -1241,7 +1241,7 @@ async function renderFilterPreview() {
   out.width = base.width;
   out.height = base.height;
   out.getContext('2d').drawImage(base, 0, 0);
-  const { applyFilter } = await import('./image-proc.js?v=16');
+  const { applyFilter } = await import('./image-proc.js?v=17');
   applyFilter(out, state.filterValue, state.filterContrast);
 }
 
@@ -2240,7 +2240,7 @@ function initEvents() {
       // Finish editing: rebuild cropped base canvas from adjusted quad
       const cached = pi.cache.get(pi.selectedIdx);
       if (cached) {
-        const { warpPerspective } = await import('./image-proc.js?v=16');
+        const { warpPerspective } = await import('./image-proc.js?v=17');
         cached.baseCropped = warpPerspective(cached.img, cached.quad, 900);
         cached.customEdited = true;
         pi.autoCrop = true;
