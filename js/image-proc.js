@@ -178,8 +178,20 @@ export function findFiducialMarkersQuad(source) {
   const p05 = sorted[Math.floor(n * 0.05)] || 30;
   const p50 = sorted[Math.floor(n * 0.5)] || 180;
   if (p50 - p05 < 55) return null;
-  const darkT = Math.min(115, p05 + (p50 - p05) * 0.32);
+  // Try 2 adaptive dark thresholds so shadowed or slightly bright photos still lock all 4 squares
+  const thresholds = [
+    Math.min(120, p05 + (p50 - p05) * 0.34),
+    Math.min(140, p05 + (p50 - p05) * 0.46)
+  ];
 
+  for (const darkT of thresholds) {
+    const res = findFiducialFromThreshold(gray, w, h, n, darkT);
+    if (res) return res;
+  }
+  return null;
+}
+
+function findFiducialFromThreshold(gray, w, h, n, darkT) {
   const mask = new Uint8Array(n);
   for (let i = 0; i < n; i++) {
     if (gray[i] <= darkT) mask[i] = 1;
@@ -188,8 +200,8 @@ export function findFiducialMarkersQuad(source) {
   // BFS connected components for solid square black markers
   const visited = new Uint8Array(n);
   const stack = [];
-  const minArea = Math.max(18, Math.round(n * 0.00035));
-  const maxArea = Math.round(n * 0.02);
+  const minArea = Math.max(16, Math.round(n * 0.00028));
+  const maxArea = Math.round(n * 0.025);
   const markers = [];
 
   for (let y = 1; y < h - 1; y++) {
@@ -225,9 +237,10 @@ export function findFiducialMarkersQuad(source) {
       const bw = maxX - minX + 1;
       const bh = maxY - minY + 1;
       const aspect = bw / Math.max(1, bh);
-      if (aspect < 0.58 || aspect > 1.72) continue;
+      // Allow slight tilt/perspective foreshortening on phone photos
+      if (aspect < 0.5 || aspect > 1.95) continue;
       const solidity = count / (bw * bh);
-      if (solidity < 0.66) continue;
+      if (solidity < 0.56) continue;
 
       markers.push({
         cx: (sumX / count) / w,
@@ -245,12 +258,11 @@ export function findFiducialMarkersQuad(source) {
   const pickCorner = (fnX, fnY) => {
     const cands = markers.filter((m) => fnX(m.cx) && fnY(m.cy));
     if (!cands.length) return null;
-    // Favor both outer corner distance and marker size (corner squares are biggest!)
     cands.sort((a, b) => {
       const distA = Math.hypot(a.cx - 0.5, a.cy - 0.5);
       const distB = Math.hypot(b.cx - 0.5, b.cy - 0.5);
-      const scoreA = distA * 1.4 + Math.sqrt(a.area) * 0.02;
-      const scoreB = distB * 1.4 + Math.sqrt(b.area) * 0.02;
+      const scoreA = distA * 1.45 + Math.sqrt(a.area) * 0.024;
+      const scoreB = distB * 1.45 + Math.sqrt(b.area) * 0.024;
       return scoreB - scoreA;
     });
     return cands[0];
@@ -262,35 +274,36 @@ export function findFiducialMarkersQuad(source) {
   const bl = pickCorner((x) => x < 0.45, (y) => y > 0.55);
   if (!tl || !tr || !br || !bl) return null;
 
-  // Ensure the 4 chosen corner markers have similar sizes (true printed fiducial set)
+  // Ensure the 4 chosen corner markers belong to the same printed fiducial set
   const areas = [tl.area, tr.area, br.area, bl.area].sort((a, b) => a - b);
-  if (areas[3] / Math.max(1, areas[0]) > 2.6) return null;
+  if (areas[3] / Math.max(1, areas[0]) > 3.8) return null;
 
-  // Expand strictly along the TRUE sheet plane (zero axis-aligned skew, zero clamp distortion!).
-  // Use the exact 4 sub-pixel centroids and move outward slightly via vector extrapolation
-  // so all 4 black corner squares sit tightly inside the perfectly straight rectangle.
-  const pts = [
-    { x: tl.cx, y: tl.cy },
-    { x: tr.cx, y: tr.cy },
-    { x: br.cx, y: br.cy },
-    { x: bl.cx, y: bl.cy }
+  // Bilinear edge-vector extrapolation: adds an IDENTICAL uniform margin around
+  // the 4 sub-pixel centroids in true sheet space (zero shear, zero trapezoid skew!).
+  const vTop = { x: tr.cx - tl.cx, y: tr.cy - tl.cy };
+  const vBot = { x: br.cx - bl.cx, y: br.cy - bl.cy };
+  const vLeft = { x: bl.cx - tl.cx, y: bl.cy - tl.cy };
+  const vRight = { x: br.cx - tr.cx, y: br.cy - tr.cy };
+  const len = (v) => Math.max(0.1, Math.hypot(v.x, v.y));
+  const avgMarkerW = (tl.bw + tr.bw + br.bw + bl.bw) * 0.25;
+  const avgMarkerH = (tl.bh + tr.bh + br.bh + bl.bh) * 0.25;
+  const m = Math.max(avgMarkerW, avgMarkerH) * 1.15;
+
+  const mxTop = m / len(vTop);
+  const mxBot = m / len(vBot);
+  const myLeft = m / len(vLeft);
+  const myRight = m / len(vRight);
+
+  const quad = [
+    { x: tl.cx - vTop.x * mxTop - vLeft.x * myLeft, y: tl.cy - vTop.y * mxTop - vLeft.y * myLeft },
+    { x: tr.cx + vTop.x * mxTop - vRight.x * myRight, y: tr.cy + vTop.y * mxTop - vRight.y * myRight },
+    { x: br.cx + vBot.x * mxBot + vRight.x * myRight, y: br.cy + vBot.y * mxBot + vRight.y * myRight },
+    { x: bl.cx - vBot.x * mxBot + vLeft.x * myLeft, y: bl.cy - vBot.y * mxBot + vLeft.y * myLeft }
   ];
-  const centerX = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) * 0.25;
-  const centerY = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) * 0.25;
-  const avgMarkerFrac = Math.max(
-    (tl.bw + tr.bw + br.bw + bl.bw) * 0.25,
-    (tl.bh + tr.bh + br.bh + bl.bh) * 0.25
-  );
-  // Symmetric expansion (~1.1x marker width) keeps all 4 squares intact like CamScanner
-  const expand = 1 + Math.min(0.085, Math.max(0.045, avgMarkerFrac * 2.1));
-  const quad = pts.map((p) => ({
-    x: centerX + (p.x - centerX) * expand,
-    y: centerY + (p.y - centerY) * expand
-  }));
 
   if (!isSaneQuad(quad)) return null;
   const qArea = quadArea(quad);
-  if (qArea < 0.28) return null;
+  if (qArea < 0.24) return null;
 
   return { quad, confidence: 0.99, mode: 'omr' };
 }
